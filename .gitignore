@@ -1,13 +1,25 @@
-
+# IDE / editor
 .idea/
 
+# Nextflow runtime artifacts
 .nextflow/
-
+.nextflow.log*
 work/
 *.log
 *.log.*
 
+# Pipeline outputs & reports
 results/
+results_*/
 report-*.html
 trace-*.tsv
-failed_logs/
+
+# Python & tooling
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+.ruff_cache/

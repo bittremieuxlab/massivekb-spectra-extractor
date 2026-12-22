@@ -1,0 +1,244 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/bittremieux-lab/massivekb-spectra-extractor/main/nextflow_schema.json",
+  "title": "bittremieux-lab/massivekb-spectra-extractor pipeline parameters",
+  "description": "Extract MS2 and flanking MS1 spectra from MassIVE-KB into HUPO-PSI mzPeak or MGF.",
+  "type": "object",
+  "$defs": {
+    "input_output_options": {
+      "title": "Input/output options",
+      "type": "object",
+      "description": "Define pipeline inputs, output destinations, compression, and spectrum serialization format.",
+      "properties": {
+        "task_id": {
+          "type": ["string", "null"],
+          "default": null,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$",
+          "description": "MassIVE-KB ProteoSAFe task ID (downloads metadata automatically unless --metadata_tsv is provided)."
+        },
+        "metadata_tsv": {
+          "type": ["string", "null"],
+          "default": null,
+          "format": "file-path",
+          "description": "Path to a local metadata TSV (skips DOWNLOAD_METADATA)."
+        },
+        "outdir": {
+          "type": ["string", "null"],
+          "default": null,
+          "format": "directory-path",
+          "description": "Output directory (defaults to results_<task_id> or results_local)."
+        },
+        "output_prefix": {
+          "type": ["string", "null"],
+          "default": null,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$",
+          "description": "Filename stem and mzPeak run ID for merged output (defaults to massivekb_<task_id>)."
+        },
+        "output_format": {
+          "type": "string",
+          "default": "mzpeak",
+          "enum": ["mzpeak", "mgf"],
+          "description": "Output spectrum archive format: 'mzpeak' (MS1 + MS2) or 'mgf' (MS2 only)."
+        },
+        "publish_dir_mode": {
+          "type": "string",
+          "default": "copy",
+          "enum": ["copy", "link", "move", "symlink", "rellink"],
+          "description": "Nextflow publishDir mode for final merged outputs and summaries."
+        },
+        "intermediate_compression_level": {
+          "type": "integer",
+          "default": 1,
+          "minimum": 1,
+          "maximum": 22,
+          "description": "Parquet Zstd compression level for ephemeral per-batch mzPeak archives."
+        },
+        "compression_level": {
+          "type": "integer",
+          "default": 3,
+          "minimum": 1,
+          "maximum": 22,
+          "description": "Parquet Zstd compression level for the final merged mzPeak archive."
+        }
+      }
+    },
+    "ms1_selection_options": {
+      "title": "Flanking MS1 selection options",
+      "type": "object",
+      "description": "Control optional extraction of flanking MS1 scans around target MS2 spectra.",
+      "properties": {
+        "ms1_flanking_scans": {
+          "type": "integer",
+          "default": 0,
+          "minimum": 0,
+          "description": "Maximum flanking MS1 scans selected on each side of every target MS2 (0 disables count-based selection)."
+        },
+        "ms1_rt_window": {
+          "type": ["number", "null"],
+          "default": null,
+          "exclusiveMinimum": 0,
+          "description": "Retention-time half-window in seconds around each target MS2 (intersects with --ms1_flanking_scans when both are set)."
+        }
+      }
+    },
+    "tsv_column_options": {
+      "title": "Metadata TSV column options",
+      "type": "object",
+      "description": "Column names parsed from the input metadata TSV.",
+      "properties": {
+        "group_column": {
+          "type": "string",
+          "default": "filename",
+          "description": "TSV column containing spectrum file paths used to group and download runs."
+        },
+        "scan_column": {
+          "type": "string",
+          "default": "scan",
+          "description": "TSV column containing integer target MS2 scan numbers."
+        },
+        "annotation_column": {
+          "type": ["string", "null"],
+          "default": "annotation",
+          "description": "Optional TSV column with peptide/spectrum annotations (ignored if absent or empty)."
+        },
+        "charge_column": {
+          "type": ["string", "null"],
+          "default": "charge",
+          "description": "Optional TSV column with fallback precursor charge states (ignored if absent or empty)."
+        }
+      }
+    },
+    "download_ftp_options": {
+      "title": "Batching, download, caching, and FTP options",
+      "type": "object",
+      "description": "Configure ProteoSAFe metadata retrieval, dataset-scoped batching, FTP mirrors, download caching, concurrency, and retry policies.",
+      "properties": {
+        "runs_per_task": {
+          "type": "integer",
+          "default": 10,
+          "minimum": 1,
+          "description": "Maximum distinct runs from the same dataset packed into each parallel EXTRACT_RUN batch task."
+        },
+        "proteosafe_url": {
+          "type": "string",
+          "default": "https://massive.ucsd.edu/ProteoSAFe/DownloadResult",
+          "description": "ProteoSAFe DownloadResult HTTP endpoint."
+        },
+        "proteosafe_view": {
+          "type": "string",
+          "default": "candidate_library_spectra",
+          "description": "ProteoSAFe view parameter requested when downloading metadata."
+        },
+        "http_timeout": {
+          "type": "number",
+          "default": 60,
+          "exclusiveMinimum": 0,
+          "description": "HTTP socket timeout in seconds for metadata downloads."
+        },
+        "http_max_retries": {
+          "type": "integer",
+          "default": 3,
+          "minimum": 1,
+          "description": "Maximum retry attempts for transient HTTP errors."
+        },
+        "max_download_forks": {
+          "type": "integer",
+          "default": 10,
+          "minimum": 1,
+          "description": "Maximum concurrent EXTRACT_RUN batch tasks."
+        },
+        "max_retries": {
+          "type": "integer",
+          "default": 3,
+          "minimum": 0,
+          "description": "Nextflow retries per EXTRACT_RUN task on transient failures (exit code 75 or scheduler OOM/timeout)."
+        },
+        "ftp_host": {
+          "type": "string",
+          "default": "massive-ftp.ucsd.edu",
+          "description": "FTP server hostname for spectrum file downloads."
+        },
+        "ftp_timeout": {
+          "type": "number",
+          "default": 60,
+          "exclusiveMinimum": 0,
+          "description": "FTP socket timeout in seconds."
+        },
+        "ftp_max_retries": {
+          "type": "integer",
+          "default": 3,
+          "minimum": 1,
+          "description": "In-process FTP retry attempts per storage root."
+        },
+        "ftp_roots": {
+          "type": ["string", "null"],
+          "default": null,
+          "description": "Comma-separated FTP root overrides (pass empty string '' for rootless FTP; omit for MassIVE z01/x01/v01 defaults)."
+        },
+        "massive_path_rewrites": {
+          "type": "boolean",
+          "default": true,
+          "description": "Apply known MassIVE-KB dataset FTP path rewrites (set false for generic repositories)."
+        },
+        "local_mirror_dir": {
+          "type": ["string", "null"],
+          "default": null,
+          "format": "directory-path",
+          "description": "Optional read-only local spectrum mirror directory checked before cache and FTP."
+        },
+        "download_cache_dir": {
+          "type": ["string", "null"],
+          "default": null,
+          "format": "directory-path",
+          "description": "Optional write-through download cache directory reused atomically across reruns."
+        },
+        "retry_failed": {
+          "type": ["string", "null"],
+          "default": null,
+          "format": "file-path",
+          "description": "Optional failed_processes.csv from a prior run to extract only previously failed runs."
+        }
+      }
+    },
+    "resource_container_options": {
+      "title": "Resource and container options",
+      "type": "object",
+      "description": "Cap dynamic retry resources and configure the container image.",
+      "properties": {
+        "max_cpus": {
+          "type": "integer",
+          "default": 16,
+          "minimum": 1,
+          "description": "Maximum CPUs any single process may request."
+        },
+        "max_memory": {
+          "type": "string",
+          "default": "128.GB",
+          "description": "Maximum memory any single process may request (e.g. '32.GB')."
+        },
+        "max_time": {
+          "type": "string",
+          "default": "72.h",
+          "description": "Maximum walltime any single process may request (e.g. '24.h')."
+        },
+        "container_image": {
+          "type": "string",
+          "default": "ghcr.io/bittremieux-lab/massivekb-spectra-extractor:0.2.0",
+          "description": "OCI container image used with docker, singularity, apptainer, or podman profiles."
+        },
+        "help": {
+          "type": "boolean",
+          "default": false,
+          "description": "Display pipeline help message and exit."
+        }
+      }
+    }
+  },
+  "allOf": [
+    { "$ref": "#/$defs/input_output_options" },
+    { "$ref": "#/$defs/ms1_selection_options" },
+    { "$ref": "#/$defs/tsv_column_options" },
+    { "$ref": "#/$defs/download_ftp_options" },
+    { "$ref": "#/$defs/resource_container_options" }
+  ]
+}

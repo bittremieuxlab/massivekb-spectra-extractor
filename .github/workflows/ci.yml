@@ -1,0 +1,119 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  python:
+    name: Python (lint, types, unit tests, build)
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          python-version: ${{ matrix.python-version }}
+
+      - name: Sync dependencies
+        run: uv sync --locked --all-groups
+
+      - name: Check formatting and linting
+        run: |
+          uv run ruff format --check src/ tests/
+          uv run ruff check src/ tests/
+
+      - name: Type-check with ty
+        run: uv run ty check src/ tests/
+
+      - name: Validate nextflow_schema.json
+        run: uv run python -m json.tool nextflow_schema.json > /dev/null
+
+      - name: Run Python unit & CLI tests
+        run: uv run pytest -v --ignore=tests/test_nextflow.py
+
+      - name: Build wheel and sdist
+        run: uv build
+
+  nextflow:
+    name: Nextflow (lint, integration & test profile)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          python-version: "3.12"
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - uses: nf-core/setup-nextflow@v2
+        with:
+          version: "26.04.6"
+
+      - name: Sync Python package
+        run: uv sync --locked --all-groups
+
+      - name: Lint Nextflow scripts and configs
+        run: >-
+          nextflow lint
+          main.nf
+          nextflow.config
+          conf/*.config
+          workflows/*.nf
+          modules/local/*/main.nf
+
+      - name: Run Nextflow integration tests
+        run: uv run pytest -v tests/test_nextflow.py
+
+      - name: Run offline test profile
+        run: |
+          nextflow run . --help -ansi-log false
+          nextflow run . -profile test,uv -ansi-log false
+          test -s results_test/massivekb_test.mzpeak
+          grep -q "Succeeded: 1" results_test/processing_summary.txt
+
+  container:
+    name: Docker image build and test profile
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - uses: nf-core/setup-nextflow@v2
+        with:
+          version: "26.04.6"
+
+      - name: Build container image
+        run: docker build -t massivekb-spectra-extractor:ci .
+
+      - name: Smoke-test installed CLIs inside container
+        run: |
+          docker run --rm massivekb-spectra-extractor:ci massivekb-download-metadata --version
+          docker run --rm massivekb-spectra-extractor:ci massivekb-group-tsv --version
+          docker run --rm massivekb-spectra-extractor:ci massivekb-extract-run --version
+          docker run --rm massivekb-spectra-extractor:ci massivekb-merge-spectra --version
+          docker run --rm massivekb-spectra-extractor:ci massivekb-summarize-run --version
+
+      - name: Run Nextflow test profile inside Docker container
+        run: |
+          nextflow run . -profile test,docker --container_image massivekb-spectra-extractor:ci -ansi-log false
+          test -s results_test/massivekb_test.mzpeak
+          grep -q "Succeeded: 1" results_test/processing_summary.txt

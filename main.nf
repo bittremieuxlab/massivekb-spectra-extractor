@@ -1,256 +1,123 @@
 #!/usr/bin/env nextflow
 
-process DOWNLOAD_METADATA{
-    tag "download_metadata"
-    scratch true
+/*
+ * MassIVE-KB spectral reference extraction pipeline entry point.
+ */
 
-    input:
-        val task_id
+include { MASSIVEKB_EXTRACT } from './workflows/massivekb_extract'
 
-    output:
-        path "*.tsv"
+def helpMessage() {
+    log.info """
+    =========================================================================
+     MassIVE-KB Spectra Extractor (v${workflow.manifest.version})
+    =========================================================================
+    Usage:
+      nextflow run bittremieux-lab/massivekb-spectra-extractor --task_id <ID> [options]
+      nextflow run . -profile test,uv
 
-    script:
-    """
-    # Download and unzip the metadata.
-    curl -X POST "https://massive.ucsd.edu/ProteoSAFe/DownloadResult?view=candidate_library_spectra&task=${task_id}" -o candidate_library_spectra_${task_id}.zip
-    unzip candidate_library_spectra_${task_id}.zip -x params.xml
-    """
+    Input / Output:
+      --task_id                        MassIVE-KB ProteoSAFe task ID (or use --metadata_tsv)
+      --metadata_tsv                   Local metadata TSV (skips DOWNLOAD_METADATA)
+      --outdir                         Output directory (default: results_<task_id>)
+      --output_prefix                  Merged file prefix (default: massivekb_<task_id>)
+      --output_format                  'mzpeak' (default) or 'mgf'
+      --publish_dir_mode               publishDir mode: copy, link, move, symlink (default: copy)
+      --intermediate_compression_level Per-batch Zstd compression level (default: 1)
+      --compression_level              Final merged Zstd compression level (default: 3)
+
+    Flanking MS1 Selection:
+      --ms1_flanking_scans             Flanking MS1 scans per side of each MS2 (default: 0)
+      --ms1_rt_window                  RT half-window in seconds around each MS2 (default: null)
+
+    Metadata TSV Columns:
+      --group_column                   Column with spectrum file paths (default: filename)
+      --scan_column                    Column with integer MS2 scan numbers (default: scan)
+      --annotation_column              Optional annotation column (default: annotation)
+      --charge_column                  Optional fallback charge column (default: charge)
+
+    Batching, Download, Caching & Retry:
+      --runs_per_task                  Max runs per dataset batch task (default: 10)
+      --max_download_forks             Max concurrent EXTRACT_RUN batch tasks (default: 10)
+      --max_retries                    Nextflow retries on transient failures (default: 3)
+      --proteosafe_url                 ProteoSAFe DownloadResult URL
+      --proteosafe_view                ProteoSAFe result view (default: candidate_library_spectra)
+      --http_timeout                   HTTP timeout in seconds (default: 60)
+      --http_max_retries               HTTP retry count for metadata download (default: 3)
+      --ftp_host                       FTP hostname (default: massive-ftp.ucsd.edu)
+      --ftp_timeout                    FTP socket timeout in seconds (default: 60)
+      --ftp_max_retries                In-process FTP retry attempts (default: 3)
+      --ftp_roots                      Comma-separated FTP roots ('' for rootless FTP)
+      --massive_path_rewrites          Apply MassIVE-KB path rewrites (default: true)
+      --local_mirror_dir               Read-only local spectrum mirror checked before FTP
+      --download_cache_dir             Optional write-through download cache for fast reruns
+      --retry_failed                   Optional failed_processes.csv to retry only failed runs
+
+    Compute & Profiles:
+      --max_cpus                       Max CPUs per process (default: 16)
+      --max_memory                     Max memory per process (default: 128.GB)
+      --max_time                       Max walltime per process (default: 72.h)
+      --container_image                Container image for container profiles
+      -profile                         standard (default), uv, docker, singularity,
+                                       apptainer, podman, test
+    """.stripIndent()
 }
 
-process GROUP_TSV{
-    tag "group_tsv"
-
-    input:
-        path psms_tsv
-        val group_column
-
-    output:
-        path "groups"
-
-    script:
-    """
-    group_tsv.py $psms_tsv $group_column "groups"
-    """
-}
-
-process MZML_GROUP_TO_MGF{
-    tag "mgf_conversion:${mzml_group_tsv.baseName}"
-    maxForks 5
-    errorStrategy 'ignore'
-
-    input:
-        path mzml_group_tsv
-        val cleaned_signal
-        val task_id
-
-    output:
-        path "*.mgf", optional: true
-
-    script:
-    """
-    # Set environment variable so Python script knows where to write failed logs
-    export PIPELINE_DIR="${projectDir}"
-    export TASK_ID="${task_id}"
-
-    # Run the Python script - let it succeed or fail naturally
-    # Failed logs are written to persistent failed_logs_${task_id}/ directory by the Python script
-    python ${projectDir}/mzml_group_to_mgf.py $mzml_group_tsv
-    """
-}
-
-process MERGE_MGFS {
-    input:
-        path mgf_files
-        val task_id
-
-    output:
-        path "massiveKB_${task_id}.mgf", optional: true
-
-    publishDir "results_${task_id}", mode: 'symlink'
-
-    when:
-    mgf_files.size() > 0
-
-    script:
-    """
-    # Use find to handle large numbers of MGF files (avoiding ls *.mgf which fails with too many files)
-    mgf_count=\$(find . -maxdepth 1 -name "*.mgf" ! -name "massiveKB_${task_id}.mgf" | wc -l)
-
-    if [ \$mgf_count -gt 0 ]; then
-        # Use find with xargs to safely handle large numbers of files
-        find . -maxdepth 1 -name "*.mgf" ! -name "massiveKB_${task_id}.mgf" -print0 | xargs -0 cat > massiveKB_${task_id}.mgf
-        echo "Merged \$mgf_count MGF files into massiveKB_${task_id}.mgf"
-    else
-        echo "No MGF files to merge"
-        touch massiveKB_${task_id}.mgf
-    fi
-    """
-}
-
-process CLEAN_FAILED_LOGS_DIR {
-    tag "clean_failed_logs"
-    cache false
-
-    input:
-        path groups_dir
-        val task_id
-
-    output:
-        val "CLEANED"
-
-    script:
-    """
-    # Clean the failed_logs directory before starting MGF processing
-    # This ensures that previously failed files that now succeed are properly removed
-    if [ -d "${projectDir}/failed_logs_${task_id}" ]; then
-        echo "Cleaning existing failed_logs_${task_id} directory..."
-        rm -rf ${projectDir}/failed_logs_${task_id}/*.csv 2>/dev/null || true
-        echo "Failed logs directory cleaned"
-    else
-        echo "No failed_logs_${task_id} directory to clean"
-    fi
-    """
-}
-
-process COLLECT_FAILED_LOGS {
-    tag "collect_failed"
-    cache false  // Never cache this process
-
-    input:
-        val mgf_processing_done  // Dependency to ensure this runs after MGF processing
-        val task_id
-
-    output:
-        path "failed_processes.csv", optional: true
-
-    publishDir "results_${task_id}", mode: 'copy'
-
-    script:
-    """
-    # Check if failed_logs directory exists and has files in the pipeline directory
-    if [ -d "${projectDir}/failed_logs_${task_id}" ] && [ \$(ls ${projectDir}/failed_logs_${task_id}/*.csv 2>/dev/null | wc -l) -gt 0 ]; then
-        # Create CSV header
-        echo "mzml_file,error_message,spectra_count" > failed_processes.csv
-
-        # Merge all CSV files
-        for failed_file in ${projectDir}/failed_logs_${task_id}/*.csv; do
-            if [ -f "\$failed_file" ]; then
-                cat "\$failed_file" >> failed_processes.csv
-            fi
-        done
-
-        failed_count=\$(ls ${projectDir}/failed_logs_${task_id}/*.csv | wc -l)
-        echo "Merged \$failed_count failed process CSV files"
-    else
-        echo "No failed files found"
-        # Don't create the file if no failures
-    fi
-    """
-}
-
-process CREATE_PROCESSING_SUMMARY {
-    cache false  // Never cache this process
-
-    input:
-        path mgf_files
-        val total_inputs
-        val mgf_processing_done  // Dependency to ensure this runs after MGF processing
-        val task_id
-
-    output:
-        path "processing_summary.txt"
-
-    publishDir "results_${task_id}", mode: 'copy'
-
-    script:
-    """
-    echo "=== PROCESSING SUMMARY ===" > processing_summary.txt
-    echo "Generated on: \$(date)" >> processing_summary.txt
-    echo "Task ID: ${task_id}" >> processing_summary.txt
-    echo "" >> processing_summary.txt
-
-    # Count successful MGF files
-    successful_files=\$(find . -maxdepth 1 -name "*.mgf" | wc -l)
-
-    # Count failed files from persistent directory in pipeline directory
-    if [ -d "${projectDir}/failed_logs_${task_id}" ]; then
-        failed_files=\$(ls ${projectDir}/failed_logs_${task_id}/*.csv 2>/dev/null | wc -l)
-    else
-        failed_files=0
-    fi
-
-    # Total should be the number of input files
-    total_files=$total_inputs
-
-    echo "Total files processed: \$total_files" >> processing_summary.txt
-    echo "Successful: \$successful_files" >> processing_summary.txt
-    echo "Failed: \$failed_files" >> processing_summary.txt
-
-    if [ \$total_files -gt 0 ]; then
-        # Calculate success rate using shell arithmetic (avoiding bc dependency)
-        success_rate=\$(( successful_files * 100 / total_files ))
-        echo "Success rate: \${success_rate}%" >> processing_summary.txt
-    else
-        echo "Success rate: 0%" >> processing_summary.txt
-    fi
-
-    echo "" >> processing_summary.txt
-
-    if [ \$failed_files -gt 0 ]; then
-        echo "=== FAILED FILES ===" >> processing_summary.txt
-        for failed_file in ${projectDir}/failed_logs_${task_id}/*.csv; do
-            if [ -f "\$failed_file" ]; then
-                basename "\$failed_file" .csv >> processing_summary.txt
-            fi
-        done
-    fi
-    """
-}
-
-
-workflow extract_psms{
-    // Check if task_id is provided
-    if (!params.task_id) {
-        error "Please provide a task_id parameter: --task_id YOUR_TASK_ID"
+def logCompletionSummary() {
+    if (!workflow.success) {
+        def err_lines = [
+            "=========================================================================",
+            " Pipeline failed after ${workflow.duration}",
+            " Error          : ${workflow.errorMessage ?: 'See .nextflow.log for details'}",
+            "=========================================================================",
+        ]
+        log.error err_lines.join('\n')
+        return
     }
 
-    metadata_tsv = DOWNLOAD_METADATA(params.task_id)
-    mzml_groups_dir = GROUP_TSV(metadata_tsv, "filename")
+    def effective_task_id = params.task_id ?: 'local'
+    def effective_prefix = params.output_prefix ?: "massivekb_${effective_task_id}"
+    def outdir_str = params.outdir ? params.outdir.toString() : "results_${effective_task_id}"
+    def stats = [:]
+    try {
+        def summary_file = file(outdir_str).resolve('processing_summary.txt')
+        if (summary_file.isFile()) {
+            summary_file.readLines('UTF-8').each { line ->
+                def sep = line.indexOf(':')
+                if (sep > 0 && !line.startsWith('===')) {
+                    stats[line.substring(0, sep).trim()] = line.substring(sep + 1).trim()
+                }
+            }
+        }
+    } catch (Exception _ignored) {
+        // Non-fatal: e.g. remote object store or stub run.
+    }
 
-    mzml_groups = mzml_groups_dir.flatMap { dir -> file("${dir}/*") }
-
-    // Count total input files for summary
-    total_count = mzml_groups.count()
-
-    // Clean failed_logs directory before starting MGF processing
-    cleaned_signal = CLEAN_FAILED_LOGS_DIR(mzml_groups_dir, params.task_id)
-
-    // Process all mzML groups - let them succeed or fail naturally
-    // Failed logs are written to persistent failed_logs_${task_id}/ directory
-    mgf_files = MZML_GROUP_TO_MGF(mzml_groups, cleaned_signal, params.task_id)
-
-    // Collect successful MGF files and merge them
-    mgf_files_collected = mgf_files.filter { it.size() > 0 }.collect()
-    merged_mgf = MERGE_MGFS(mgf_files_collected, params.task_id)
-
-    // Create a completion signal after all MGF processing is done
-    // This ensures collection processes run after all MGF processes (successful and failed)
-    mgf_processing_complete = mgf_files.collect().map { "MGF_PROCESSING_DONE" }
-
-    // Collect failed logs - never cached, always reflects current state
-    failed_summary = COLLECT_FAILED_LOGS(mgf_processing_complete, params.task_id)
-
-    // Create processing summary - never cached, always reflects current state
-    processing_summary = CREATE_PROCESSING_SUMMARY(
-        mgf_files_collected,
-        total_count,
-        mgf_processing_complete,
-        params.task_id
-    )
+    def failed_n = stats['Failed'] ? (stats['Failed'] as int) : 0
+    def done_lines = [
+        "=========================================================================",
+        " Pipeline completed in ${workflow.duration}",
+    ]
+    if (stats['Total runs']) {
+        def fail_suffix = failed_n > 0 ? ", ${failed_n} failed" : ''
+        done_lines << " Runs           : ${stats['Succeeded']}/${stats['Total runs']} succeeded (${stats['Success rate']})${fail_suffix}"
+        def target_str = stats['Target PSMs requested'] ? "; ${stats['Target PSMs requested']} target PSMs" : ''
+        done_lines << " Spectra        : ${stats['MS2 spectra extracted']} MS2, ${stats['MS1 spectra extracted']} MS1 (${stats['Total spectra extracted']} total${target_str})"
+    }
+    done_lines << " Outputs        : ${outdir_str}/${effective_prefix}.${params.output_format}"
+    done_lines << "                  ${outdir_str}/processing_summary.txt"
+    if (failed_n > 0) {
+        done_lines << " Failures       : ${outdir_str}/failed_processes.csv"
+        done_lines << "                  Re-run with --retry_failed ${outdir_str}/failed_processes.csv"
+    }
+    done_lines << "========================================================================="
+    log.info done_lines.join('\n')
 }
 
-// Default workflow
 workflow {
-    extract_psms()
+    if (params.help) {
+        helpMessage()
+        return
+    }
+    workflow.onComplete = { logCompletionSummary() }
+    MASSIVEKB_EXTRACT()
 }
