@@ -8,6 +8,7 @@ import logging
 import os
 import sys
 import time
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -46,6 +47,11 @@ from massivekb_extractor.proteosafe import (
     DEFAULT_PROTEOSAFE_URL,
     DEFAULT_PROTEOSAFE_VIEW,
     download_proteosafe_metadata,
+)
+from massivekb_extractor.splitting import (
+    SPLIT_NAMES,
+    SplitConfig,
+    split_mzpeak_files,
 )
 from massivekb_extractor.summary import generate_summary_and_failures
 
@@ -901,9 +907,9 @@ def _collect_inputs(
     explicit: list[Path],
     input_dir: Path | None,
     pattern: str,
-    output_path: Path,
+    exclude_paths: Sequence[Path],
 ) -> list[Path]:
-    resolved_out = output_path.resolve()
+    resolved_excludes = {p.resolve() for p in exclude_paths}
     seen: set[Path] = set()
     candidates: list[Path] = []
 
@@ -911,7 +917,7 @@ def _collect_inputs(
         if not path.is_file():
             raise FileNotFoundError(f"Input file not found: {path}")
         resolved = path.resolve()
-        if resolved == resolved_out or resolved in seen:
+        if resolved in resolved_excludes or resolved in seen:
             continue
         seen.add(resolved)
         candidates.append(path)
@@ -923,7 +929,7 @@ def _collect_inputs(
             if not path.is_file():
                 continue
             resolved = path.resolve()
-            if resolved == resolved_out or resolved in seen:
+            if resolved in resolved_excludes or resolved in seen:
                 continue
             seen.add(resolved)
             candidates.append(path)
@@ -940,7 +946,7 @@ def merge_spectra_main(argv: list[str] | None = None) -> int:
     default_glob = "*.mzpeak" if args.output_format == "mzpeak" else "*.mgf"
     pattern = args.glob or default_glob
     input_paths = _collect_inputs(
-        args.inputs, args.input_dir, pattern, args.output
+        args.inputs, args.input_dir, pattern, [args.output]
     )
 
     if args.output_format == "mzpeak":
@@ -965,6 +971,240 @@ def merge_spectra_main(argv: list[str] | None = None) -> int:
             f"Merged {merged_files} MGF files into {args.output} "
             f"({elapsed:.1f}s)"
         )
+    return 0
+
+
+def _build_split_spectra_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description=(
+            "Split mzPeak archives into sequence-disjoint train/val/test sets."
+        )
+    )
+    _add_version_argument(parser)
+    parser.add_argument(
+        "inputs",
+        nargs="*",
+        type=Path,
+        help="Input per-run or batch .mzpeak files",
+    )
+    parser.add_argument(
+        "--input-dir",
+        type=Path,
+        default=None,
+        help="Directory to scan for inputs (avoids ARG_MAX limits)",
+    )
+    parser.add_argument(
+        "--glob",
+        default=None,
+        help="Glob pattern used with --input-dir (default: *.mzpeak)",
+    )
+    parser.add_argument(
+        "--output-dir",
+        type=Path,
+        default=Path("."),
+        help="Directory for split .mzpeak archives and reports (default: .)",
+    )
+    parser.add_argument(
+        "--output-prefix",
+        default=None,
+        help=(
+            "Output filename prefix (<prefix>_{train,val,test}.mzpeak); "
+            "defaults to input stem for a single positional file"
+        ),
+    )
+    parser.add_argument(
+        "--split-ratios",
+        default=None,
+        help=(
+            "Train,val,test ratios, e.g. '80,10,10' or '0.8,0.1,0.1' "
+            "(default: 80,10,10)"
+        ),
+    )
+    parser.add_argument(
+        "--val-size",
+        type=int,
+        default=None,
+        help="Absolute validation split size in PSMs (pairs with --test-size)",
+    )
+    parser.add_argument(
+        "--test-size",
+        type=int,
+        default=None,
+        help="Absolute test split size in PSMs (pairs with --val-size)",
+    )
+    parser.add_argument(
+        "--max-edit-distance",
+        type=float,
+        default=0.20,
+        help=(
+            "Maximum normalized Levenshtein distance to link peptides "
+            "(default: 0.20)"
+        ),
+    )
+    parser.add_argument(
+        "--link-substrings",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Link nested missed-cleavage substrings across peptides",
+    )
+    parser.add_argument(
+        "--min-substring-length",
+        type=int,
+        default=6,
+        help="Minimum length for nested substring edges (default: 6)",
+    )
+    parser.add_argument(
+        "--max-cluster-fraction",
+        type=float,
+        default=0.005,
+        help="Maximum cluster weight fraction cap in (0, 1] (default: 0.005)",
+    )
+    parser.add_argument(
+        "--seed",
+        type=int,
+        default=42,
+        help="Random seed for deterministic splitting (default: 42)",
+    )
+    parser.add_argument(
+        "--ms1-flanking-scans",
+        type=int,
+        default=None,
+        help="Override flanking MS1 scans per side (default: auto)",
+    )
+    parser.add_argument(
+        "--ms1-rt-window",
+        type=float,
+        default=None,
+        help="Override MS1 RT half-window in seconds (default: auto)",
+    )
+    parser.add_argument(
+        "--task-id",
+        default="unknown",
+        help="MassIVE-KB task identifier stored in mzPeak metadata",
+    )
+    parser.add_argument(
+        "--compression-level",
+        type=int,
+        default=3,
+        help="Parquet Zstd compression level for split mzPeak archives",
+    )
+    parser.add_argument(
+        "--report-output",
+        type=Path,
+        default=None,
+        help=(
+            "Output path for split_report.txt "
+            "(default: <output-dir>/split_report.txt)"
+        ),
+    )
+    parser.add_argument(
+        "--stats-output",
+        type=Path,
+        default=None,
+        help=(
+            "Output path for split_stats.json "
+            "(default: <output-dir>/split_stats.json)"
+        ),
+    )
+    return parser
+
+
+def split_spectra_main(argv: list[str] | None = None) -> int:
+    """Split mzPeak archives into disjoint train/val/test sets."""
+    _configure_logging()
+    _configure_arrow_threads()
+    args = _build_split_spectra_parser().parse_args(argv)
+
+    if not args.inputs and args.input_dir is None:
+        raise ValueError("Provide at least one input file or --input-dir")
+
+    if args.output_prefix is not None:
+        output_prefix = args.output_prefix.strip()
+        if not output_prefix:
+            raise ValueError("--output-prefix must not be empty")
+    elif args.input_dir is None and len(args.inputs) == 1:
+        output_prefix = args.inputs[0].stem.strip()
+        if not output_prefix:
+            raise ValueError(
+                "Could not infer --output-prefix from input filename"
+            )
+    else:
+        raise ValueError(
+            "--output-prefix is required when using --input-dir or multiple "
+            "input files"
+        )
+
+    config = SplitConfig.from_args(
+        split_ratios=args.split_ratios,
+        val_size=args.val_size,
+        test_size=args.test_size,
+        max_edit_distance=args.max_edit_distance,
+        link_substrings=args.link_substrings,
+        min_substring_length=args.min_substring_length,
+        max_cluster_fraction=args.max_cluster_fraction,
+        seed=args.seed,
+    )
+
+    exclude_paths = [
+        args.output_dir / f"{output_prefix}_{split_name}.mzpeak"
+        for split_name in SPLIT_NAMES
+    ]
+    pattern = args.glob or "*.mzpeak"
+    input_paths = _collect_inputs(
+        args.inputs, args.input_dir, pattern, exclude_paths
+    )
+    if not input_paths:
+        raise ValueError("No input .mzpeak files matched the provided inputs")
+
+    report_path = (
+        args.report_output
+        if args.report_output is not None
+        else args.output_dir / "split_report.txt"
+    )
+    stats_path = (
+        args.stats_output
+        if args.stats_output is not None
+        else args.output_dir / "split_stats.json"
+    )
+
+    t0 = time.monotonic()
+    report = split_mzpeak_files(
+        input_paths,
+        args.output_dir,
+        output_prefix,
+        config=config,
+        task_id=str(args.task_id),
+        ms1_flanking_scans=args.ms1_flanking_scans,
+        ms1_rt_window_sec=args.ms1_rt_window,
+        compression_level=args.compression_level,
+        report_path=report_path,
+        stats_path=stats_path,
+    )
+    elapsed = time.monotonic() - t0
+    train = report.splits["train"]
+    val = report.splits["val"]
+    test = report.splits["test"]
+    print(
+        f"Split {len(input_paths)} mzPeak archives "
+        f"({report.total_ms2_psms} PSMs -> "
+        f"train={train.actual_psms}, val={val.actual_psms}, "
+        f"test={test.actual_psms}) "
+        f"into {args.output_dir} ({elapsed:.1f}s)"
+    )
+    print(
+        f"Peptides: {report.unique_canonical_peptides} canonical "
+        f"({report.unique_raw_annotations} annotations, "
+        f"{report.final_clusters} clusters) -> "
+        f"train={train.unique_canonical_peptides}, "
+        f"val={val.unique_canonical_peptides}, "
+        f"test={test.unique_canonical_peptides}; "
+        f"leakage: overlap={report.canonical_peptide_overlap}, "
+        f"edit={report.edit_edges_cross_split}/{report.edit_edges} "
+        f"({report.edit_edges_cross_split_pct:.2f}%), "
+        f"substring={report.substring_edges_cross_split}/"
+        f"{report.total_substring_edges} "
+        f"({report.substring_edges_cross_split_pct:.2f}%)"
+    )
     return 0
 
 

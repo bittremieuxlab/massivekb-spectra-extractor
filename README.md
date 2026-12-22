@@ -67,6 +67,27 @@ uv run massivekb-merge-spectra \
     results_YOUR_MASSIVE_TASK_ID/massivekb_YOUR_MASSIVE_TASK_ID.mzpeak \
     results_retry/massivekb_YOUR_MASSIVE_TASK_ID.mzpeak
 
+# Sequence-disjoint, similarity-aware train/val/test split in Nextflow
+# (default 80/10/10; replaces MERGE_SPECTRA with SPLIT_SPECTRA directly on batches)
+nextflow run . \
+    --task_id YOUR_MASSIVE_TASK_ID \
+    --split_dataset \
+    --split_ratios 80,10,10
+
+# Two-way split with absolute validation target (omits _test.mzpeak)
+nextflow run . \
+    --task_id YOUR_MASSIVE_TASK_ID \
+    --val_size 50000 \
+    --test_size 0
+
+# Standalone splitting of one or more existing .mzpeak archives
+uv run massivekb-split-spectra \
+    --output-dir split_out \
+    --output-prefix massivekb_YOUR_MASSIVE_TASK_ID \
+    --split-ratios 80,10,10 \
+    --max-edit-distance 0.2 \
+    results_YOUR_MASSIVE_TASK_ID/massivekb_YOUR_MASSIVE_TASK_ID.mzpeak
+
 # Legacy MS2-only MGF output
 nextflow run . \
     --task_id YOUR_MASSIVE_TASK_ID \
@@ -110,6 +131,15 @@ nextflow run . \
 | `--intermediate_compression_level` | `1` | Fast Parquet Zstd level for ephemeral per-batch archives |
 | `--compression_level` | `3` | Parquet Zstd level for the final merged `.mzpeak` archive |
 | `--publish_dir_mode` | `copy` | Nextflow `publishDir` mode (`copy`, `link`, `move`, `symlink`, `rellink`) |
+| `--split_dataset` | `false` | Enable sequence-disjoint train/val/test splitting (`.mzpeak` only; emits `split_report.txt` and `split_stats.json`) |
+| `--split_ratios` | `null` | Relative `train,val,test` ratios (e.g. `'80,10,10'`, `'80/10/10'`, `'0.8,0.1,0.1'`; defaults to `80,10,10` when `--split_dataset` is set) |
+| `--val_size` | `null` | Absolute validation PSM target (pair with `--test_size`; `0` omits `_val.mzpeak`) |
+| `--test_size` | `null` | Absolute test PSM target (pair with `--val_size`; `0` omits `_test.mzpeak`) |
+| `--split_max_edit_distance` | `0.2` | Maximum normalized Levenshtein edit distance to link peptides (`0` disables edit edges) |
+| `--split_link_substrings` | `true` | Link exact nested missed-cleavage substrings across peptides |
+| `--split_min_substring_length` | `6` | Minimum shorter-peptide length for nested substring edges |
+| `--split_max_cluster_fraction` | `0.005` | Maximum cluster weight fraction cap before Louvain partitioning (`1.0` uses pure connected components) |
+| `--split_seed` | `42` | Random seed for deterministic splitting |
 
 See [`nextflow_schema.json`](nextflow_schema.json) or run `nextflow run . --help` for the complete parameter list (custom TSV columns, rootless FTP / PRIDE mirrors, resource limits, and container profiles).
 
@@ -133,6 +163,7 @@ See [`nextflow_schema.json`](nextflow_schema.json) or run `nextflow run . --help
 │   ├── group_tsv/main.nf
 │   ├── extract_run/main.nf
 │   ├── merge_spectra/main.nf
+│   ├── split_spectra/main.nf
 │   └── summarize_runs/main.nf
 ├── src/massivekb_extractor/        # Installable Python package (extraction, FTP, ProteoSAFe, mzPeak/MGF I/O, CLI)
 ├── tests/                          # pytest unit, CLI, and live Nextflow integration tests
@@ -160,9 +191,13 @@ flowchart TD
         EN
     end
 
-    E1 -->|"batch spectra"| MERGE["MERGE_SPECTRA"]
+    E1 -->|"batch spectra"| MERGE["MERGE_SPECTRA (default)"]
     E2 --> MERGE
     EN --> MERGE
+
+    E1 -->|"--split_dataset"| SPLIT["SPLIT_SPECTRA (optional)"]
+    E2 --> SPLIT
+    EN --> SPLIT
 
     E1 -.->|"batch stats"| SUM
     E2 -.-> SUM
@@ -170,6 +205,7 @@ flowchart TD
     GRP -.->|"manifest.tsv"| SUM
 
     MERGE --> OUT["Combined .mzpeak / .mgf"]
+    SPLIT --> SOUT["<prefix>_{train,val,test}.mzpeak, split_report.txt, split_stats.json"]
     SUM --> REP["processing_summary.txt & failed_processes.csv"]
 ```
 
@@ -177,8 +213,9 @@ flowchart TD
 2. **`FILTER_PSMS`** *(optional)*: Normalizes peptide annotations to ProForma 2.0 and limits PSMs per unique `(peptidoform, charge)` (`--max_psms_per_peptidoform`, default `1`) while maximizing coverage across datasets and runs (skipped when set to `0` or `null`).
 3. **`GROUP_TSV`**: Ensures peptide annotations are in ProForma 2.0, deduplicates LC-MS runs, optionally filters to `--retry_failed`, and partitions runs into dataset-scoped batches (`--runs_per_task`) along with a `manifest.tsv`.
 4. **`EXTRACT_RUN`** *(parallel)*: Processes up to `--max_download_forks` batches concurrently—checking `--local_mirror_dir` and `--download_cache_dir` before FTP—and extracts target MS2 spectra plus optional flanking MS1 scans. Per-run errors are isolated so one bad file does not abort the rest of its batch.
-5. **`MERGE_SPECTRA`**: Combines all extracted batches into a single `<output_prefix>.mzpeak` (or `.mgf`) archive.
-6. **`SUMMARIZE_RUNS`**: Writes `processing_summary.txt` (including a source-coverage section when `FILTER_PSMS` ran) and `failed_processes.csv` (which can be passed to `--retry_failed` to reprocess only failed runs).
+5. **`MERGE_SPECTRA`** *(default)*: Combines all extracted batches into a single `<output_prefix>.mzpeak` (or `.mgf`) archive.
+6. **`SPLIT_SPECTRA`** *(optional, when `--split_dataset`, `--split_ratios`, `--val_size`, or `--test_size` is set)*: Replaces `MERGE_SPECTRA` and partitions extracted `.mzpeak` batches directly into sequence-disjoint, similarity-aware `<output_prefix>_{train,val,test}.mzpeak` archives (omitting `0`-target splits), preserving parent and flanking MS1 scans, enforcing PTM/charge/`I-L`/`N-D`/`Q-E` canonical disjointness, and emitting `split_report.txt` and `split_stats.json`.
+7. **`SUMMARIZE_RUNS`**: Writes `processing_summary.txt` (including a source-coverage section when `FILTER_PSMS` ran) and `failed_processes.csv` (which can be passed to `--retry_failed` to reprocess only failed runs).
 
 ## Output Format (mzPeak)
 

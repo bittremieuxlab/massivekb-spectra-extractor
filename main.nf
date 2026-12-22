@@ -57,6 +57,17 @@ def helpMessage() {
       --download_cache_dir             Optional write-through download cache for fast reruns
       --retry_failed                   Optional failed_processes.csv to retry only failed runs
 
+    Dataset Splitting (optional; disabled by default):
+      --split_dataset                  Enable sequence-disjoint train/val/test splitting (default: false)
+      --split_ratios                   Train,val,test ratios, e.g. '80,10,10' (default: null -> 80,10,10)
+      --val_size                       Absolute validation PSM target; pair with --test_size (default: null)
+      --test_size                      Absolute test PSM target; pair with --val_size (default: null)
+      --split_max_edit_distance        Max normalized Levenshtein distance in [0, 1) (default: 0.2)
+      --split_link_substrings          Link nested missed-cleavage substrings (default: true)
+      --split_min_substring_length     Min nested substring length in residues (default: 6)
+      --split_max_cluster_fraction     Max cluster fraction cap in (0, 1] (default: 0.005)
+      --split_seed                     Random seed for deterministic splitting (default: 42)
+
     Compute & Profiles:
       --max_cpus                       Max CPUs per process (default: 16)
       --max_memory                     Max memory per process (default: 128.GB)
@@ -82,8 +93,23 @@ def logCompletionSummary() {
     def effective_task_id = params.task_id ?: 'local'
     def effective_prefix = params.output_prefix ?: "massivekb_${effective_task_id}"
     def outdir_str = params.outdir ? params.outdir.toString() : "results_${effective_task_id}"
+    def split_flag = (
+        (params.split_dataset instanceof Boolean)
+            ? params.split_dataset
+            : (params.split_dataset != null && params.split_dataset.toString().trim().toLowerCase() == 'true')
+    )
+    def split_enabled = (
+        split_flag ||
+        params.split_ratios != null ||
+        params.val_size != null ||
+        params.test_size != null
+    )
     def stats = [:]
     def coverage_report_exists = false
+    def split_report_file = null
+    def split_stats = [:]
+    def split_sections = [:]
+    def split_files = []
     try {
         def outdir_path = file(outdir_str)
         def summary_file = outdir_path.resolve('processing_summary.txt')
@@ -96,6 +122,54 @@ def logCompletionSummary() {
             }
         }
         coverage_report_exists = outdir_path.resolve('source_coverage_report.txt').isFile()
+        def cand_report = outdir_path.resolve('split_report.txt')
+        if (split_enabled && cand_report.isFile()) {
+            split_report_file = cand_report
+            def current_section = null
+            def skipped_splits = [] as Set
+            cand_report.readLines('UTF-8').each { line ->
+                def trimmed = line.trim()
+                if (trimmed in ['[train]', '[val]', '[test]']) {
+                    current_section = trimmed.substring(1, trimmed.length() - 1)
+                    split_sections[current_section] = [:]
+                    return
+                }
+                if (current_section != null && !line.startsWith(' ') && !trimmed.isEmpty()) {
+                    current_section = null
+                }
+                if (current_section != null && line.startsWith(' ')) {
+                    def sec_sep = trimmed.indexOf(':')
+                    if (sec_sep > 0) {
+                        def sec_key = trimmed.substring(0, sec_sep).trim()
+                        def sec_val = trimmed.substring(sec_sep + 1).trim()
+                        split_sections[current_section][sec_key] = sec_val
+                        if (sec_key == 'Output file' && sec_val.contains('skipped (target=0)')) {
+                            skipped_splits << current_section
+                        }
+                    }
+                    return
+                }
+                def sep = line.indexOf(':')
+                if (
+                    sep > 0 &&
+                    !line.startsWith(' ') &&
+                    !line.startsWith('===') &&
+                    !line.startsWith('---') &&
+                    !line.startsWith('[')
+                ) {
+                    split_stats[line.substring(0, sep).trim()] = line.substring(sep + 1).trim()
+                }
+            }
+            ['train', 'val', 'test'].each { sname ->
+                if (skipped_splits.contains(sname)) {
+                    return
+                }
+                def spath = outdir_path.resolve("${effective_prefix}_${sname}.mzpeak")
+                if (spath.isFile()) {
+                    split_files << "${outdir_str}/${effective_prefix}_${sname}.mzpeak"
+                }
+            }
+        }
     } catch (Exception _ignored) {
         // Non-fatal: e.g. remote object store or stub run.
     }
@@ -117,10 +191,77 @@ def logCompletionSummary() {
         def eff_str = stats['Effective datasets'] ? "; effective datasets ${stats['Effective datasets']}" : ''
         done_lines << " Coverage       : ${retained_str}datasets ${stats['Dataset coverage']}${run_cov_str}${eff_str}"
     }
-    done_lines << " Outputs        : ${outdir_str}/${effective_prefix}.${params.output_format}"
-    done_lines << "                  ${outdir_str}/processing_summary.txt"
-    if (coverage_report_exists) {
-        done_lines << "                  ${outdir_str}/source_coverage_report.txt"
+    if (split_report_file != null) {
+        def first_out = split_files ? split_files[0] : "${outdir_str}/split_report.txt"
+        done_lines << " Outputs        : ${first_out}"
+        split_files.drop(1).each { sf ->
+            done_lines << "                  ${sf}"
+        }
+        if (split_files) {
+            done_lines << "                  ${outdir_str}/split_report.txt"
+        }
+        done_lines << "                  ${outdir_str}/split_stats.json"
+        done_lines << "                  ${outdir_str}/processing_summary.txt"
+        if (coverage_report_exists) {
+            done_lines << "                  ${outdir_str}/source_coverage_report.txt"
+        }
+        if (split_stats['Train PSMs'] || split_stats['Validation PSMs'] || split_stats['Test PSMs']) {
+            done_lines << " Splits         : train=${split_stats['Train PSMs'] ?: '0'} | val=${split_stats['Validation PSMs'] ?: '0'} | test=${split_stats['Test PSMs'] ?: '0'}"
+        }
+        if (split_sections) {
+            def pep_parts = ['train', 'val', 'test'].collect { sname ->
+                def sec = split_sections[sname] ?: [:]
+                def canon_n = sec['Unique canonical peptides'] ?: '0'
+                def ann_n = sec['Unique raw annotations'] ?: '0'
+                return "${sname}=${canon_n} (${ann_n} ann.)"
+            }
+            def tot_parts = []
+            if (split_stats['Unique canonical peptides']) {
+                tot_parts << "${split_stats['Unique canonical peptides']} canonical"
+            }
+            if (split_stats['Unique raw annotations']) {
+                tot_parts << "${split_stats['Unique raw annotations']} ann."
+            }
+            if (split_stats['Final clusters']) {
+                tot_parts << "${split_stats['Final clusters']} clusters"
+            }
+            def tot_suffix = tot_parts ? " [${tot_parts.join(', ')} total]" : ''
+            done_lines << " Peptides       : ${pep_parts.join(' | ')}${tot_suffix}"
+
+            def len_parts = []
+            ['train', 'val', 'test'].each { sname ->
+                def sec = split_sections[sname] ?: [:]
+                def raw_len = sec['Canonical length stats']
+                if (!raw_len || raw_len == 'n/a') {
+                    return
+                }
+                def lmap = [:]
+                raw_len.split(',').each { tok ->
+                    def kv = tok.trim().split('=', 2)
+                    if (kv.size() == 2) {
+                        lmap[kv[0].trim()] = kv[1].trim()
+                    }
+                }
+                if (lmap['median'] && lmap['mean']) {
+                    len_parts << "${sname}=${lmap['median']} med (mean ${lmap['mean']})"
+                }
+            }
+            if (len_parts) {
+                done_lines << " Peptide len    : ${len_parts.join(' | ')}"
+            }
+        }
+        if (split_stats['Cross-split edit edges']) {
+            def sub_suffix = split_stats['Cross-split substring edges']
+                ? ", cross-split substring=${split_stats['Cross-split substring edges']}"
+                : ''
+            done_lines << " Leakage        : canonical overlap=${split_stats['Canonical peptide overlap'] ?: '0'}, cross-split edit=${split_stats['Cross-split edit edges']}${sub_suffix}"
+        }
+    } else {
+        done_lines << " Outputs        : ${outdir_str}/${effective_prefix}.${params.output_format}"
+        done_lines << "                  ${outdir_str}/processing_summary.txt"
+        if (coverage_report_exists) {
+            done_lines << "                  ${outdir_str}/source_coverage_report.txt"
+        }
     }
     if (failed_n > 0) {
         done_lines << " Failures       : ${outdir_str}/failed_processes.csv"

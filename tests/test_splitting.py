@@ -1,0 +1,1200 @@
+"""Unit tests for splitting config, canonicalization, and graph."""
+
+from __future__ import annotations
+
+import json
+
+import numpy as np
+import pytest
+from pyteomics import proforma as pyteo_proforma
+
+from massivekb_extractor import splitting as splitting_mod
+from massivekb_extractor.splitting import (
+    EDGE_EDIT,
+    EDGE_SUBSTRING,
+    EDIT_EDGE_WEIGHT,
+    SPLIT_NAMES,
+    SUBSTRING_EDGE_WEIGHT,
+    ClusterResult,
+    SimilarityGraph,
+    SplitAssignment,
+    SplitConfig,
+    SplitMetrics,
+    SplitReport,
+    SplitTargets,
+    assign_clusters_to_splits,
+    build_similarity_graph,
+    canonicalize_peptide_sequence,
+    cluster_peptides,
+    compute_split_report,
+    format_split_report,
+    myers_levenshtein_batch,
+    parse_split_ratios,
+    resolve_split_targets,
+    ukkonen_banded_levenshtein,
+)
+
+
+def test_split_names_constant() -> None:
+    assert SPLIT_NAMES == ("train", "val", "test")
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("80,10,10", (0.8, 0.1, 0.1)),
+        ("80/10/10", (0.8, 0.1, 0.1)),
+        ("80:10:10", (0.8, 0.1, 0.1)),
+        ("0.8,0.1,0.1", (0.8, 0.1, 0.1)),
+        ("90,10,0", (0.9, 0.1, 0.0)),
+        ("90,0,10", (0.9, 0.0, 0.1)),
+        ("0.85/0.15/0", (0.85, 0.15, 0.0)),
+        (" 80 , 10 , 10 ", (0.8, 0.1, 0.1)),
+    ],
+)
+def test_parse_split_ratios_valid(
+    raw: str, expected: tuple[float, float, float]
+) -> None:
+    got = parse_split_ratios(raw)
+    assert got == pytest.approx(expected, abs=1e-9)
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "",
+        "   ",
+        "80,20",
+        "80,10,5",
+        "0.8,0.1,0.2",
+        "0,50,50",
+        "100,0,0",
+        "1,0,0",
+        "-10,60,50",
+        "80,nan,20",
+        "80,inf,20",
+        "a,b,c",
+        "80,,20",
+    ],
+)
+def test_parse_split_ratios_invalid(bad: str) -> None:
+    with pytest.raises(ValueError):
+        parse_split_ratios(bad)
+
+
+def test_split_config_validation_and_mutual_exclusivity() -> None:
+    cfg = SplitConfig.from_args()
+    assert cfg.mode == "ratios"
+    assert cfg.ratios == pytest.approx((0.8, 0.1, 0.1))
+
+    abs_cfg = SplitConfig.from_args(val_size=100, test_size=0)
+    assert abs_cfg.mode == "absolute"
+    assert abs_cfg.ratios is None
+
+    with pytest.raises(ValueError, match="mutually exclusive"):
+        SplitConfig.from_args(
+            split_ratios="80,10,10", val_size=10, test_size=10
+        )
+    with pytest.raises(ValueError, match="mutually exclusive"):
+        SplitConfig.from_args(split_ratios="80,10,10", val_size=10)
+    with pytest.raises(ValueError, match="both"):
+        SplitConfig.from_args(val_size=10)
+    with pytest.raises(ValueError, match="both"):
+        SplitConfig.from_args(test_size=10)
+    with pytest.raises(ValueError):
+        SplitConfig.from_args(val_size=0, test_size=0)
+    with pytest.raises(ValueError):
+        SplitConfig.from_args(val_size=-1, test_size=10)
+    with pytest.raises(ValueError):
+        SplitConfig.from_args(max_edit_distance=1.0)
+    with pytest.raises(ValueError):
+        SplitConfig.from_args(max_edit_distance=-0.1)
+    with pytest.raises(ValueError):
+        SplitConfig.from_args(max_edit_distance=float("nan"))
+    with pytest.raises(ValueError):
+        SplitConfig.from_args(min_substring_length=0)
+    with pytest.raises(ValueError):
+        SplitConfig.from_args(max_cluster_fraction=0.0)
+    with pytest.raises(ValueError):
+        SplitConfig.from_args(max_cluster_fraction=1.1)
+    with pytest.raises(ValueError):
+        SplitConfig.from_args(seed=-1)
+
+    # Direct constructor validation enforces the same invariants.
+    with pytest.raises(ValueError):
+        SplitConfig(ratios=(0.0, 0.5, 0.5))
+    with pytest.raises(ValueError):
+        SplitConfig(ratios=None, val_size=10, test_size=None)
+
+
+def test_resolve_split_targets() -> None:
+    rel = SplitConfig.from_args(split_ratios="80,10,10")
+    t = resolve_split_targets(rel, 1000)
+    assert isinstance(t, SplitTargets)
+    assert t.as_tuple == (800, 100, 100)
+    assert t.total == 1000
+    assert t.active_splits == (0, 1, 2)
+
+    # Tiny dataset bumps non-zero val/test to at least 1.
+    t_tiny = resolve_split_targets(rel, 4)
+    assert t_tiny.as_tuple == (2, 1, 1)
+    with pytest.raises(ValueError):
+        resolve_split_targets(rel, 2)
+    with pytest.raises(ValueError):
+        resolve_split_targets(rel, 0)
+
+    # Extreme ratio rounding still reserves at least 1 PSM for train.
+    t_extreme = resolve_split_targets(
+        SplitConfig.from_args(split_ratios="1,50,49"), 3
+    )
+    assert t_extreme.as_tuple == (1, 1, 1)
+
+    # 2-way ratio split.
+    t_two = resolve_split_targets(
+        SplitConfig.from_args(split_ratios="90,10,0"), 100
+    )
+    assert t_two.as_tuple == (90, 10, 0)
+    assert t_two.active_splits == (0, 1)
+
+    # Absolute mode & overflow rejection.
+    t_abs = resolve_split_targets(
+        SplitConfig.from_args(val_size=25, test_size=15), 100
+    )
+    assert t_abs.as_tuple == (60, 25, 15)
+    with pytest.raises(ValueError):
+        resolve_split_targets(
+            SplitConfig.from_args(val_size=50, test_size=50), 100
+        )
+
+
+@pytest.mark.parametrize(
+    "proforma_seq",
+    [
+        "PEPTIDE",
+        "[Acetyl]-PEPTIDE",
+        "[Carbamyl][Ammonia-loss]-QAAAAGIFLNNVK",
+        "C[Carbamidomethyl]M[Oxidation]K",
+        "K[Dimethyl:2H(4)]PEPTIDE",
+        "<[Carbamidomethyl]@C>PEPTCIDEM[Oxidation]K",
+        "{Glycan:Hex}PEPTIDE",
+        "[Phospho]^2?PEPTIDE",
+        "PEPTIDE-[Amidated]",
+        "A(BC)[Phospho]D",
+        "(?DQ)NGTWEM[Oxidation]K",
+        "PEPTIDE/2",
+        "A(B[Oxidation]C)[Phospho]D/3",
+    ],
+)
+def test_canonicalize_matches_pyteomics_proforma_oracle(
+    proforma_seq: str,
+) -> None:
+    residues, _ = pyteo_proforma.parse(proforma_seq)
+    oracle = (
+        "".join(aa for aa, _ in residues)
+        .upper()
+        .translate(str.maketrans("IJNBQZ", "LLDDEE"))
+    )
+    assert canonicalize_peptide_sequence(proforma_seq) == oracle
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        (None, ""),
+        ("", ""),
+        ("   ", ""),
+        ("-17.027QAAAAGIFLNNVK", "EAAAAGLFLDDVK"),
+        ("+43.006-17.027QPEPTIDE", "EPEPTLDE"),
+        ("C+57.021M+15.995+15.995K", "CMK"),
+        ("N+0.984Q+0.984PEPTIDE", "DEPEPTLDE"),
+        ("M(Oxidation)K", "MK"),
+        ("M(+15.995)K", "MK"),
+        ("M(15.995)K", "MK"),
+        ("K(GG)PEPTIDE", "KPEPTLDE"),
+        ("(Acetyl)PEPTIDE", "PEPTLDE"),
+        ("PEPTIJNBQZUOX", "PEPTLLDDEEUOX"),
+        ("A(B[Oxidation]C)[Phospho]D", "ADCD"),
+        ("peptide/2", "PEPTLDE"),
+    ],
+)
+def test_canonicalize_legacy_and_equivalences(
+    raw: str | None, expected: str
+) -> None:
+    assert canonicalize_peptide_sequence(raw) == expected
+
+
+def test_canonicalize_equates_ptm_il_nd_qe_and_charge() -> None:
+    variants = [
+        "PEPTINQK",
+        "PEPTLDEK",
+        "PEPTIN+0.984Q+0.984K",
+        "[Acetyl]-PEPTIN[Deamidated]Q[Deamidated]K/3",
+        "PEPTLD+15.995EK",
+        "PEPTJBZK",
+    ]
+    assert len({canonicalize_peptide_sequence(v) for v in variants}) == 1
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "A[XLMOD:02001#XL1]K//B[#XL1]R",
+        "PEPTIDE/2+OTHER/3",
+        "PEPTIDE/+2+OTHER/+3",
+        "PEPT[OxIDE",
+        "PEPT(OxIDE",
+        "PEPT]IDE",
+        "A(B[C)D",
+        "K[Dimethyl:2H(4]PEPTIDE",
+        "M15.995K",
+        "[Oxidation]",
+        "(?)",
+        "K.PEPTIDE.R",
+        "PEPTIDÉ",
+    ],
+)
+def test_canonicalize_rejects_malformed_and_multichain(bad: str) -> None:
+    with pytest.raises(ValueError):
+        canonicalize_peptide_sequence(bad)
+
+
+def _wagner_fischer(a: str, b: str) -> int:
+    """Reference pure-Python Levenshtein distance oracle."""
+    if len(a) < len(b):
+        a, b = b, a
+    prev = list(range(len(b) + 1))
+    for i, ca in enumerate(a, start=1):
+        cur = [i]
+        for j, cb in enumerate(b, start=1):
+            cost = 0 if ca == cb else 1
+            cur.append(min(cur[j - 1] + 1, prev[j] + 1, prev[j - 1] + cost))
+        prev = cur
+    return prev[-1]
+
+
+def _encode_for_myers(seqs: list[str]) -> tuple[np.ndarray, np.ndarray]:
+    max_len = max(len(s) for s in seqs)
+    encoded = np.full((len(seqs), max_len), 26, dtype=np.uint8)
+    lengths = np.empty(len(seqs), dtype=np.int32)
+    for i, s in enumerate(seqs):
+        lengths[i] = len(s)
+        for j, ch in enumerate(s):
+            encoded[i, j] = ord(ch) - 65
+    return encoded, lengths
+
+
+def _mutate(rng: np.random.Generator, seq: str, edits: int) -> str:
+    alphabet = "ACDEFGHKLMPQRSTVWY"
+    chars = list(seq)
+    for _ in range(edits):
+        op = int(rng.integers(0, 3))
+        if op == 0 or len(chars) <= 6:
+            pos = int(rng.integers(0, len(chars)))
+            repl = alphabet[int(rng.integers(0, len(alphabet)))]
+            chars[pos] = repl if repl != chars[pos] else "A"
+        elif op == 1:
+            pos = int(rng.integers(0, len(chars) + 1))
+            chars.insert(pos, alphabet[int(rng.integers(0, len(alphabet)))])
+        else:
+            chars.pop(int(rng.integers(0, len(chars))))
+    return "".join(chars)
+
+
+def test_myers_and_ukkonen_match_wagner_fischer_oracle() -> None:
+    rng = np.random.default_rng(123)
+    alphabet = list("ACDEFGHKLMPQRSTVWY")
+
+    def rand_seq(length: int) -> str:
+        return "".join(rng.choice(alphabet, size=length))
+
+    # Explicit boundary lengths 1, 63, 64 plus random 1..64 pairs.
+    pairs: list[tuple[str, str]] = [
+        ("A", "A"),
+        ("A", "C"),
+        ("A", "AC"),
+        (rand_seq(63), rand_seq(63)),
+        (rand_seq(64), rand_seq(64)),
+    ]
+    base64 = rand_seq(64)
+    pairs.extend(
+        [
+            (base64, base64),
+            (base64, base64[:-1] + ("C" if base64[-1] != "C" else "D")),
+            (base64, "W" + base64[:-1]),
+            (base64, base64[1:] + "W"),
+            (base64, base64[:63]),
+            (base64[:63], base64),
+            ("A" * 64, "C" * 64),
+            ("A" * 64, "A" * 32 + "C" * 32),
+        ]
+    )
+    for _ in range(120):
+        la = int(rng.integers(1, 65))
+        lb = int(rng.integers(1, 65))
+        a = rand_seq(la)
+        if rng.random() < 0.5:
+            b = rand_seq(lb)
+        else:
+            edits = int(rng.integers(0, 6))
+            b = _mutate(rng, a, edits)
+            if len(b) > 64:
+                b = b[:64]
+        pairs.append((a, b))
+
+    all_seqs = [s for pair in pairs for s in pair]
+    encoded, lengths = _encode_for_myers(all_seqs)
+    u = np.arange(0, len(all_seqs), 2, dtype=np.int32)
+    v = u + 1
+
+    # Empty batch returns empty int32 array.
+    empty = myers_levenshtein_batch(
+        encoded,
+        lengths,
+        np.empty(0, dtype=np.int32),
+        np.empty(0, dtype=np.int32),
+    )
+    assert empty.shape == (0,)
+    assert empty.dtype == np.int32
+
+    got = myers_levenshtein_batch(encoded, lengths, u, v)
+    assert got.dtype == np.int32
+    for idx, (a, b) in enumerate(pairs):
+        assert int(got[idx]) == _wagner_fischer(a, b), (len(a), len(b))
+
+    # Ukkonen banded DP across lengths 65..95 within and past max_dist.
+    assert ukkonen_banded_levenshtein("", "", 0) == 0
+    assert ukkonen_banded_levenshtein("A" * 70, "A" * 70, 0) == 0
+    assert ukkonen_banded_levenshtein("A" * 70, "A" * 75, 4) == 5
+    assert ukkonen_banded_levenshtein("A" * 70, "A" * 75, 5) == 5
+    for _ in range(40):
+        la = int(rng.integers(65, 96))
+        a = rand_seq(la)
+        edits = int(rng.integers(0, 12))
+        b = _mutate(rng, a, edits)
+        true_d = _wagner_fischer(a, b)
+        for max_d in (0, max(0, true_d - 1), true_d, true_d + 2, 14):
+            expected = true_d if true_d <= max_d else max_d + 1
+            assert ukkonen_banded_levenshtein(a, b, max_d) == expected
+
+
+def test_build_similarity_graph_fast_path_empty() -> None:
+    empty_g = build_similarity_graph([])
+    assert isinstance(empty_g, SimilarityGraph)
+    assert empty_g.num_nodes == 0
+    assert empty_g.edge_u.shape == (0,)
+    assert empty_g.edge_u.dtype == np.int32
+    assert empty_g.edge_v.dtype == np.int32
+    assert empty_g.edge_weight.dtype == np.float32
+    assert empty_g.edge_kind.dtype == np.uint8
+
+    one_g = build_similarity_graph(["PEPTLDE"])
+    assert one_g.num_nodes == 1
+    assert len(one_g.edge_u) == 0
+
+    g = build_similarity_graph(
+        ["PEPTLDE", "PEPTLDK", "PEPTLDEK"],
+        max_edit_distance=0.0,
+        link_substrings=False,
+    )
+    assert g.num_nodes == 3
+    assert len(g.edge_u) == 0
+
+
+def test_build_similarity_graph_recall_vs_brute_force_and_edge_cases() -> None:
+    rng = np.random.default_rng(7)
+    alphabet = list("ACDEFGHKLMPQRSTVWY")
+    peps_set: set[str] = set()
+
+    # Core random peptides (len 6..25) with seeded 1-2 edit homologs.
+    anchors: list[str] = []
+    while len(anchors) < 45:
+        seq = "".join(rng.choice(alphabet, size=int(rng.integers(6, 26))))
+        if seq not in peps_set:
+            peps_set.add(seq)
+            anchors.append(seq)
+    one_edit_pairs: list[tuple[str, str]] = []
+    for anchor in anchors[:30]:
+        variant = _mutate(rng, anchor, 1)
+        if variant not in peps_set:
+            peps_set.add(variant)
+            one_edit_pairs.append((anchor, variant))
+        variant2 = _mutate(rng, anchor, 2)
+        if variant2 not in peps_set:
+            peps_set.add(variant2)
+
+    # 20 missed-cleavage extensions.
+    for anchor in anchors[:20]:
+        ext = anchor + "".join(rng.choice(alphabet, size=3))
+        peps_set.add(ext)
+
+    # Fill up to ~150 peptides.
+    while len(peps_set) < 150:
+        peps_set.add(
+            "".join(rng.choice(alphabet, size=int(rng.integers(6, 26))))
+        )
+
+    # Ultra-short len=3 pair (dist=1 -> 1/3=0.333, > 0.20, <= 0.35).
+    short_a, short_b = "ACD", "ACE"
+    peps_set.update([short_a, short_b])
+
+    # Ultra-long len=70 pair differing by 2 residues (2/70 <= 0.20).
+    long_a = "".join(rng.choice(alphabet, size=70))
+    long_list = list(long_a)
+    long_list[10] = "C" if long_list[10] != "C" else "D"
+    long_list[67] = "W" if long_list[67] != "W" else "Y"
+    long_b = "".join(long_list)
+    peps_set.update([long_a, long_b])
+
+    # 50-peptide repeat family exceeding max_exact_bucket=32.
+    for idx in range(50):
+        tail = (
+            alphabet[idx % len(alphabet)]
+            + alphabet[(idx // 2 + 1) % len(alphabet)]
+            + alphabet[(idx // 3 + 5) % len(alphabet)]
+            + alphabet[(idx * 3 + 2) % len(alphabet)]
+        )
+        peps_set.add("AAAAAA" + tail + "K")
+
+    peptides = sorted(peps_set)
+    idx_of = {p: i for i, p in enumerate(peptides)}
+
+    graph = build_similarity_graph(
+        peptides,
+        max_edit_distance=0.20,
+        link_substrings=True,
+        min_substring_length=6,
+        max_exact_bucket=32,
+    )
+
+    assert graph.num_nodes == len(peptides)
+    assert graph.edge_u.dtype == np.int32
+    assert graph.edge_v.dtype == np.int32
+    assert graph.edge_weight.dtype == np.float32
+    assert graph.edge_kind.dtype == np.uint8
+    assert np.all(graph.edge_u < graph.edge_v)
+
+    edge_map: dict[tuple[int, int], tuple[int, float]] = {}
+    for u, v, k, w in zip(
+        graph.edge_u.tolist(),
+        graph.edge_v.tolist(),
+        graph.edge_kind.tolist(),
+        graph.edge_weight.tolist(),
+        strict=True,
+    ):
+        assert (u, v) not in edge_map
+        edge_map[(u, v)] = (k, w)
+        if k & EDGE_EDIT:
+            assert w == EDIT_EDGE_WEIGHT
+            assert (
+                _wagner_fischer(peptides[u], peptides[v])
+                / max(len(peptides[u]), len(peptides[v]))
+                <= 0.20 + 1e-12
+            )
+        elif k == EDGE_SUBSTRING:
+            assert w == SUBSTRING_EDGE_WEIGHT
+        else:
+            pytest.fail(f"Unexpected edge_kind: {k}")
+
+    # Brute-force all-pairs oracle for tau = 0.20.
+    true_edges: set[tuple[int, int]] = set()
+    for i in range(len(peptides)):
+        pi = peptides[i]
+        li = len(pi)
+        for j in range(i + 1, len(peptides)):
+            pj = peptides[j]
+            lj = len(pj)
+            max_l = max(li, lj)
+            if abs(li - lj) > int(0.20 * max_l + 1e-9):
+                continue
+            if _wagner_fischer(pi, pj) / max_l <= 0.20 + 1e-12:
+                true_edges.add((i, j))
+
+    found_edit = {pair for pair, (k, _) in edge_map.items() if k & EDGE_EDIT}
+    assert found_edit <= true_edges
+    recall = len(found_edit) / len(true_edges)
+    assert recall >= 0.99
+
+    # Ultra-long len=70 pair must be connected.
+    long_pair = (
+        min(idx_of[long_a], idx_of[long_b]),
+        max(idx_of[long_a], idx_of[long_b]),
+    )
+    assert long_pair in found_edit
+
+    # All 1-edit pairs satisfying <= 0.20 must be found (100% recall).
+    for a, b in one_edit_pairs:
+        pair = (min(idx_of[a], idx_of[b]), max(idx_of[a], idx_of[b]))
+        if pair in true_edges:
+            assert pair in found_edit
+
+    # Ultra-short len=3 pair has d/max_len = 1/3 > 0.20 (no false pos),
+    # and IS found at tau = 0.35.
+    short_pair = (
+        min(idx_of[short_a], idx_of[short_b]),
+        max(idx_of[short_a], idx_of[short_b]),
+    )
+    assert short_pair not in found_edit
+
+    high_tau_g = build_similarity_graph(
+        peptides,
+        max_edit_distance=0.35,
+        link_substrings=False,
+    )
+    high_edges = {
+        (int(u), int(v))
+        for u, v in zip(
+            high_tau_g.edge_u.tolist(),
+            high_tau_g.edge_v.tolist(),
+            strict=True,
+        )
+    }
+    assert short_pair in high_edges
+
+
+def test_build_similarity_graph_nested_substrings_thresholds() -> None:
+    tail_long = "W" * 66 + "PEPTLDEK" + "GG"
+    peps = [
+        "PEPTL",  # len 5
+        "PEPTLK",  # len 6
+        "GGLVPEPTLKR",  # contains PEPTLK (not PEPTL len=5 edge)
+        "PEPTLDEK",  # len 8
+        "AAPEPTLDEKGG",  # contains PEPTLDEK (len <= 64)
+        tail_long,  # contains PEPTLDEK past position 64
+        "PEPTLDEKR",  # edit dist 1/9 <= 0.20 AND contains PEPTLDEK
+    ]
+    g6 = build_similarity_graph(
+        peps,
+        max_edit_distance=0.20,
+        link_substrings=True,
+        min_substring_length=6,
+    )
+    edges6 = {
+        (int(u), int(v)): (int(k), float(w))
+        for u, v, k, w in zip(
+            g6.edge_u.tolist(),
+            g6.edge_v.tolist(),
+            g6.edge_kind.tolist(),
+            g6.edge_weight.tolist(),
+            strict=True,
+        )
+    }
+    # PEPTLK (1) subset GGLVPEPTLKR (2): pure substring edge.
+    assert edges6[(1, 2)] == (EDGE_SUBSTRING, SUBSTRING_EDGE_WEIGHT)
+    # PEPTL (0) is len 5 < 6 so must NOT link to GGLVPEPTLKR (2).
+    assert (0, 2) not in edges6
+    # PEPTLDEK (3) and PEPTLDEKR (6): both edit AND substring.
+    assert edges6[(3, 6)] == (EDGE_EDIT | EDGE_SUBSTRING, EDIT_EDGE_WEIGHT)
+
+    # min_substring_length=8 exercises k > 6 hash path and len > 64.
+    g8 = build_similarity_graph(
+        peps,
+        max_edit_distance=0.0,
+        link_substrings=True,
+        min_substring_length=8,
+    )
+    edges8 = {
+        (int(u), int(v)): (int(k), float(w))
+        for u, v, k, w in zip(
+            g8.edge_u.tolist(),
+            g8.edge_v.tolist(),
+            g8.edge_kind.tolist(),
+            g8.edge_weight.tolist(),
+            strict=True,
+        )
+    }
+    assert set(edges8) == {(3, 4), (3, 5), (3, 6)}
+    assert all(
+        val == (EDGE_SUBSTRING, SUBSTRING_EDGE_WEIGHT)
+        for val in edges8.values()
+    )
+
+    # link_substrings=False keeps edit edges, omits pure substrings.
+    g_no_sub = build_similarity_graph(
+        peps,
+        max_edit_distance=0.20,
+        link_substrings=False,
+        min_substring_length=6,
+    )
+    edges_ns = {
+        (int(u), int(v)): (int(k), float(w))
+        for u, v, k, w in zip(
+            g_no_sub.edge_u.tolist(),
+            g_no_sub.edge_v.tolist(),
+            g_no_sub.edge_kind.tolist(),
+            g_no_sub.edge_weight.tolist(),
+            strict=True,
+        )
+    }
+    assert (1, 2) not in edges_ns
+    assert edges_ns[(3, 6)] == (EDGE_EDIT, EDIT_EDGE_WEIGHT)
+
+
+def test_build_similarity_graph_len5_and_validation() -> None:
+    # Edit at index 3 in len=5 misses naive 4-mer/spaced-4-mer seeds.
+    g5 = build_similarity_graph(
+        ["ABCDE", "ABCXE"],
+        max_edit_distance=0.20,
+        link_substrings=False,
+    )
+    assert g5.edge_u.tolist() == [0]
+    assert g5.edge_v.tolist() == [1]
+    assert g5.edge_kind.tolist() == [EDGE_EDIT]
+
+    with pytest.raises(ValueError):
+        build_similarity_graph(["PEPTLDE"], max_edit_distance=1.0)
+    with pytest.raises(ValueError):
+        build_similarity_graph(["PEPTLDE"], min_substring_length=0)
+    with pytest.raises(ValueError):
+        build_similarity_graph(["PEPTLDE"], max_exact_bucket=1)
+    with pytest.raises(ValueError):
+        build_similarity_graph(["", "PEPTLDE"])
+    with pytest.raises(ValueError):
+        build_similarity_graph(["pep", "PEPTLDE"])
+
+
+def _make_graph(
+    num_nodes: int,
+    edges: list[tuple[int, int, int, float]],
+) -> SimilarityGraph:
+    if not edges:
+        return SimilarityGraph(
+            num_nodes=num_nodes,
+            edge_u=np.empty(0, dtype=np.int32),
+            edge_v=np.empty(0, dtype=np.int32),
+            edge_weight=np.empty(0, dtype=np.float32),
+            edge_kind=np.empty(0, dtype=np.uint8),
+        )
+    edge_u = np.asarray([min(u, v) for u, v, _, _ in edges], dtype=np.int32)
+    edge_v = np.asarray([max(u, v) for u, v, _, _ in edges], dtype=np.int32)
+    edge_kind = np.asarray([k for _, _, k, _ in edges], dtype=np.uint8)
+    edge_weight = np.asarray([w for _, _, _, w in edges], dtype=np.float32)
+    return SimilarityGraph(
+        num_nodes=num_nodes,
+        edge_u=edge_u,
+        edge_v=edge_v,
+        edge_weight=edge_weight,
+        edge_kind=edge_kind,
+    )
+
+
+def test_cluster_peptides_connected_components_and_louvain() -> None:
+    # 10 small triangles (nodes 0..29) + two 15-node edit cliques (30..44,
+    # 45..59) connected by a single weight=1.0 substring bridge (44, 45).
+    edges: list[tuple[int, int, int, float]] = []
+    for comp in range(10):
+        base = comp * 3
+        edges.append((base, base + 1, EDGE_EDIT, EDIT_EDGE_WEIGHT))
+        edges.append((base + 1, base + 2, EDGE_EDIT, EDIT_EDGE_WEIGHT))
+        edges.append((base, base + 2, EDGE_EDIT, EDIT_EDGE_WEIGHT))
+
+    for clique_base in (30, 45):
+        edges.extend(
+            (i, j, EDGE_EDIT, EDIT_EDGE_WEIGHT)
+            for i in range(clique_base, clique_base + 15)
+            for j in range(i + 1, clique_base + 15)
+        )
+    edges.append((44, 45, EDGE_SUBSTRING, SUBSTRING_EDGE_WEIGHT))
+
+    graph = _make_graph(60, edges)
+    weights = np.ones(60, dtype=np.int64)
+    targets = SplitTargets(train=48, val=6, test=6)
+
+    # max_cluster_fraction = 20 / 60 yields exact cap = 20.
+    result = cluster_peptides(
+        graph,
+        weights,
+        targets,
+        max_cluster_fraction=20.0 / 60.0,
+        seed=42,
+    )
+    assert isinstance(result, ClusterResult)
+    assert result.cluster_ids.dtype == np.int32
+    assert result.cluster_ids.shape == (60,)
+    assert result.raw_connected_components == 11
+    assert result.raw_max_component_peptides == 30
+    assert result.raw_max_component_psms == 30
+    assert result.oversized_components_partitioned == 1
+    assert result.effective_max_cluster_psms == 20
+    assert result.effective_max_cluster_peptides == 20
+
+    # Contiguous cluster IDs 0..C-1.
+    unique_ids, counts = np.unique(result.cluster_ids, return_counts=True)
+    assert np.array_equal(unique_ids, np.arange(len(unique_ids)))
+    assert int(np.max(counts)) <= 20
+
+    # All 10 small components remain 100% intact and distinct.
+    small_cids: set[int] = set()
+    for comp in range(10):
+        base = comp * 3
+        cids = set(result.cluster_ids[base : base + 3].tolist())
+        assert len(cids) == 1
+        small_cids.update(cids)
+    assert len(small_cids) == 10
+
+    # Both dense edit cliques stay intact; only the substring bridge is cut.
+    clique_a = set(result.cluster_ids[30:45].tolist())
+    clique_b = set(result.cluster_ids[45:60].tolist())
+    assert len(clique_a) == 1
+    assert len(clique_b) == 1
+    assert clique_a != clique_b
+    assert clique_a.isdisjoint(small_cids)
+    assert clique_b.isdisjoint(small_cids)
+
+    # Pure CC mode (max_cluster_fraction=1.0) keeps oversized intact.
+    pure_cc = cluster_peptides(
+        graph,
+        weights,
+        targets,
+        max_cluster_fraction=1.0,
+        seed=42,
+    )
+    assert pure_cc.oversized_components_partitioned == 0
+    assert pure_cc.raw_connected_components == 11
+    assert len(set(pure_cc.cluster_ids[30:60].tolist())) == 1
+
+
+def test_cluster_peptides_small_dataset_and_small_holdout_caps() -> None:
+    # (a) N=10 (5 pairs) under default max_cluster_fraction=0.005.
+    pair_edges = [
+        (2 * i, 2 * i + 1, EDGE_EDIT, EDIT_EDGE_WEIGHT) for i in range(5)
+    ]
+    g_small = _make_graph(10, pair_edges)
+    r_small = cluster_peptides(
+        g_small,
+        np.ones(10, dtype=np.int64),
+        SplitTargets(train=8, val=1, test=1),
+        max_cluster_fraction=0.005,
+        seed=42,
+    )
+    assert r_small.effective_max_cluster_psms >= 2
+    assert r_small.effective_max_cluster_peptides >= 2
+    assert r_small.oversized_components_partitioned == 0
+    for i in range(5):
+        assert r_small.cluster_ids[2 * i] == r_small.cluster_ids[2 * i + 1]
+
+    # (b) High-percolation dataset (N=500, giant component of 490 nodes)
+    # with small absolute holdouts val=25, test=25.
+    gc_edges: list[tuple[int, int, int, float]] = [
+        (i, i + 1, EDGE_SUBSTRING, SUBSTRING_EDGE_WEIGHT) for i in range(489)
+    ]
+    # Dense edit blocks of size 40 along the chain so high cap would leave
+    # clusters exceeding holdout size 25.
+    for start in range(0, 480, 40):
+        gc_edges.extend(
+            (i, j, EDGE_EDIT, EDIT_EDGE_WEIGHT)
+            for i in range(start, start + 40)
+            for j in range(i + 1, start + 40)
+        )
+    g_perc = _make_graph(500, gc_edges)
+    w_perc = np.ones(500, dtype=np.int64)
+    t_perc = SplitTargets(train=450, val=25, test=25)
+    r_perc = cluster_peptides(
+        g_perc,
+        w_perc,
+        t_perc,
+        max_cluster_fraction=0.005,
+        seed=42,
+    )
+    c_psms = np.zeros(int(r_perc.cluster_ids.max()) + 1, dtype=np.int64)
+    np.add.at(c_psms, r_perc.cluster_ids, w_perc)
+    assert int(c_psms[c_psms <= 25].sum()) >= 50
+    a_perc = assign_clusters_to_splits(r_perc, w_perc, t_perc, seed=42)
+    assert abs(int(w_perc[a_perc.peptide_splits == 1].sum()) - 25) <= 5
+    assert abs(int(w_perc[a_perc.peptide_splits == 2].sum()) - 25) <= 5
+
+    # Also verify feasibility guard tightens cap when initial cap > s_min.
+    r_guard = cluster_peptides(
+        g_perc,
+        w_perc,
+        t_perc,
+        max_cluster_fraction=0.10,
+        seed=42,
+    )
+    assert r_guard.effective_max_cluster_psms == 12
+    cg_psms = np.zeros(int(r_guard.cluster_ids.max()) + 1, dtype=np.int64)
+    np.add.at(cg_psms, r_guard.cluster_ids, w_perc)
+    assert int(cg_psms[cg_psms <= 25].sum()) >= 50
+    a_guard = assign_clusters_to_splits(r_guard, w_perc, t_perc, seed=42)
+    assert int(w_perc[a_guard.peptide_splits == 1].sum()) == 25
+    assert int(w_perc[a_guard.peptide_splits == 2].sum()) == 25
+
+    # (c) Single atomic peptide with psm_weight=500 when targets=(900,50,50).
+    # Node 0 has weight 500 and is connected to node 1; nodes 1..500 have
+    # weight 1 each (total PSMs = 1000).
+    w_atom = np.ones(501, dtype=np.int64)
+    w_atom[0] = 500
+    g_atom = _make_graph(501, [(0, 1, EDGE_EDIT, EDIT_EDGE_WEIGHT)])
+    t_atom = SplitTargets(train=900, val=50, test=50)
+    r_atom = cluster_peptides(
+        g_atom,
+        w_atom,
+        t_atom,
+        max_cluster_fraction=0.005,
+        seed=42,
+    )
+    # Node 0 stays isolated (never merges with node 1).
+    assert r_atom.cluster_ids[0] != r_atom.cluster_ids[1]
+    a_atom = assign_clusters_to_splits(r_atom, w_atom, t_atom, seed=42)
+    assert int(a_atom.peptide_splits[0]) == 0
+    assert int(w_atom[a_atom.peptide_splits == 1].sum()) == 50
+    assert int(w_atom[a_atom.peptide_splits == 2].sum()) == 50
+    assert int(w_atom[a_atom.peptide_splits == 0].sum()) == 900
+
+
+def test_assign_clusters_unbiased_exact_targets_and_determinism() -> None:
+    rng = np.random.default_rng(2026)
+    num_clusters = 2000
+    cluster_ids = np.arange(num_clusters, dtype=np.int32)
+    psm_weights = rng.integers(1, 21, size=num_clusters, dtype=np.int64)
+    lengths = rng.integers(6, 31, size=num_clusters, dtype=np.int32)
+    total_psms = int(psm_weights.sum())
+
+    cr = ClusterResult(
+        cluster_ids=cluster_ids,
+        raw_connected_components=num_clusters,
+        raw_max_component_peptides=1,
+        raw_max_component_psms=int(np.max(psm_weights)),
+        oversized_components_partitioned=0,
+        effective_max_cluster_psms=int(np.max(psm_weights)),
+        effective_max_cluster_peptides=10,
+    )
+
+    # 80/10/10 relative split hits targets within <= 2 PSMs.
+    t_rel = resolve_split_targets(
+        SplitConfig.from_args(split_ratios="80,10,10"), total_psms
+    )
+    a1 = assign_clusters_to_splits(cr, psm_weights, t_rel, seed=42)
+    assert isinstance(a1, SplitAssignment)
+    assert a1.peptide_splits.dtype == np.int8
+    assert a1.unannotated_splits.shape == (0,)
+    for s, target in enumerate(t_rel.as_tuple):
+        actual = int(psm_weights[a1.peptide_splits == s].sum())
+        assert abs(actual - target) <= 2
+
+    # Determinism for identical seed; variation across different seeds.
+    a2 = assign_clusters_to_splits(cr, psm_weights, t_rel, seed=42)
+    a3 = assign_clusters_to_splits(cr, psm_weights, t_rel, seed=99)
+    assert np.array_equal(a1.peptide_splits, a2.peptide_splits)
+    assert not np.array_equal(a1.peptide_splits, a3.peptide_splits)
+
+    # No largest-first bias across cluster sizes or peptide lengths.
+    mean_sizes = [
+        float(psm_weights[a1.peptide_splits == s].mean()) for s in range(3)
+    ]
+    mean_lens = [
+        float(lengths[a1.peptide_splits == s].mean()) for s in range(3)
+    ]
+    assert max(mean_sizes) - min(mean_sizes) < 1.5
+    assert max(mean_lens) - min(mean_lens) < 2.0
+
+    # Absolute val=150, test=150 hits targets within <= 2 PSMs.
+    t_abs = resolve_split_targets(
+        SplitConfig.from_args(val_size=150, test_size=150), total_psms
+    )
+    a_abs = assign_clusters_to_splits(cr, psm_weights, t_abs, seed=42)
+    for s, target in enumerate(t_abs.as_tuple):
+        actual = int(psm_weights[a_abs.peptide_splits == s].sum())
+        assert abs(actual - target) <= 2
+
+    # 90/10/0 assigns exactly 0 PSMs to test.
+    t_two = resolve_split_targets(
+        SplitConfig.from_args(split_ratios="90,10,0"), total_psms
+    )
+    a_two = assign_clusters_to_splits(cr, psm_weights, t_two, seed=42)
+    assert int(psm_weights[a_two.peptide_splits == 2].sum()) == 0
+    assert int(np.count_nonzero(a_two.peptide_splits == 2)) == 0
+
+    # Unannotated items are all distributed across active splits.
+    num_unann = 20
+    t_unann = resolve_split_targets(
+        SplitConfig.from_args(split_ratios="80,10,10"),
+        total_psms + num_unann,
+    )
+    a_unann = assign_clusters_to_splits(
+        cr,
+        psm_weights,
+        t_unann,
+        num_unannotated=num_unann,
+        seed=42,
+    )
+    assert a_unann.unannotated_splits.shape == (num_unann,)
+    assert a_unann.unannotated_splits.dtype == np.int8
+    assert set(a_unann.unannotated_splits.tolist()) <= {0, 1, 2}
+    for s, target in enumerate(t_unann.as_tuple):
+        actual = int(psm_weights[a_unann.peptide_splits == s].sum()) + int(
+            np.count_nonzero(a_unann.unannotated_splits == s)
+        )
+        assert abs(actual - target) <= 2
+
+    # Inactive split never receives unannotated items.
+    t_two_u = resolve_split_targets(
+        SplitConfig.from_args(split_ratios="90,10,0"),
+        total_psms + num_unann,
+    )
+    a_two_u = assign_clusters_to_splits(
+        cr,
+        psm_weights,
+        t_two_u,
+        num_unannotated=num_unann,
+        seed=42,
+    )
+    assert int(np.count_nonzero(a_two_u.unannotated_splits == 2)) == 0
+
+
+def test_split_report_and_formatter_json_clean() -> None:
+    # 6 peptides:
+    # - train (0): nodes 0, 1, 2
+    # - val   (1): nodes 3, 4
+    # - test  (2): node 5
+    # Edges:
+    # - (0, 1): edit (within train)
+    # - (0, 3): edit (train <-> val cross-split edit)
+    # - (1, 4): substring-only (train <-> val cross-split substring)
+    # - (2, 5): edit+substring (train <-> test cross-split both)
+    edges = [
+        (0, 1, EDGE_EDIT, EDIT_EDGE_WEIGHT),
+        (0, 3, EDGE_EDIT, EDIT_EDGE_WEIGHT),
+        (1, 4, EDGE_SUBSTRING, SUBSTRING_EDGE_WEIGHT),
+        (2, 5, EDGE_EDIT | EDGE_SUBSTRING, EDIT_EDGE_WEIGHT),
+    ]
+    graph = _make_graph(6, edges)
+    psm_weights = np.asarray([10, 8, 6, 5, 4, 7], dtype=np.int64)
+    lengths = np.asarray([8, 10, 12, 9, 15, 11], dtype=np.int32)
+    targets = SplitTargets(train=25, val=10, test=7)
+    cr = ClusterResult(
+        cluster_ids=np.asarray([0, 0, 1, 2, 3, 4], dtype=np.int32),
+        raw_connected_components=1,
+        raw_max_component_peptides=6,
+        raw_max_component_psms=40,
+        oversized_components_partitioned=1,
+        effective_max_cluster_psms=20,
+        effective_max_cluster_peptides=4,
+    )
+    assignment = SplitAssignment(
+        peptide_splits=np.asarray([0, 0, 0, 1, 1, 2], dtype=np.int8),
+        unannotated_splits=np.asarray([0, 1], dtype=np.int8),
+        cluster_result=cr,
+        targets=targets,
+    )
+    cfg = SplitConfig.from_args(split_ratios="80,10,10", seed=42)
+    report = compute_split_report(
+        config=cfg,
+        graph=graph,
+        assignment=assignment,
+        canonical_lengths=lengths,
+        psm_weights=psm_weights,
+        unique_raw_annotations=10,
+        input_ms1_spectra=12,
+        output_files={
+            "train": "out_train.mzpeak",
+            "val": "out_val.mzpeak",
+            "test": "out_test.mzpeak",
+        },
+        unique_raw_annotations_by_split={"train": 5, "val": 3, "test": 2},
+        ms1_spectra_by_split={"train": 8, "val": 4, "test": 2},
+        source_files_by_split={"train": 2, "val": 2, "test": 1},
+        charge_histograms_by_split={
+            "train": {2: 15, 3: 10},
+            "val": {2: 7, "unknown": 3},
+            "test": {3: 7},
+        },
+        warnings=["synthetic warning"],
+    )
+    assert isinstance(report, SplitReport)
+    assert isinstance(report.splits["train"], SplitMetrics)
+    assert report.canonical_peptide_overlap == 0
+    assert report.total_ms2_psms == 42
+    assert report.annotated_ms2_psms == 40
+    assert report.unannotated_ms2_psms == 2
+    assert report.input_ms1_spectra == 12
+    assert report.unique_raw_annotations == 10
+    assert report.unique_canonical_peptides == 6
+    assert report.normalization_collapse_pct == pytest.approx(40.0)
+    assert report.edit_edges == 3
+    assert report.substring_only_edges == 1
+    assert report.total_edges == 4
+    assert report.total_substring_edges == 2
+    assert report.non_singleton_peptides == 6
+    assert report.edit_edges_cross_split == 2
+    assert report.edit_edges_cross_split_pct == pytest.approx(
+        200.0 / 3.0, abs=1e-6
+    )
+    assert report.substring_edges_cross_split == 2
+    assert report.substring_edges_cross_split_pct == pytest.approx(100.0)
+    assert (
+        report.holdout_leakage["val"]["peptides_with_train_edit_neighbor"] == 1
+    )
+    assert report.holdout_leakage["val"]["psms_with_train_edit_neighbor"] == 5
+    assert (
+        report.holdout_leakage["val"]["peptides_with_train_substring_partner"]
+        == 1
+    )
+    assert (
+        report.holdout_leakage["val"]["psms_with_train_substring_partner"] == 4
+    )
+    assert (
+        report.holdout_leakage["test"]["peptides_with_train_edit_neighbor"]
+        == 1
+    )
+    assert (
+        report.holdout_leakage["test"]["peptides_with_train_substring_partner"]
+        == 1
+    )
+    assert report.splits["train"].actual_psms == 25
+    assert report.splits["val"].actual_psms == 10
+    assert report.splits["test"].actual_psms == 7
+    assert report.splits["train"].ms1_spectra_written == 8
+    assert report.splits["train"].total_spectra_written == 33
+    assert report.splits["val"].charge_histogram == {"2": 7, "unknown": 3}
+
+    payload = report.to_dict()
+    encoded = json.dumps(payload, allow_nan=False)
+    decoded = json.loads(encoded)
+    assert decoded["leakage"]["canonical_peptide_overlap"] == 0
+    assert decoded["graph"]["edit_edges"] == 3
+    assert decoded["graph"]["substring_only_edges"] == 1
+    assert decoded["warnings"] == ["synthetic warning"]
+
+    text = format_split_report(report)
+    assert "Train PSMs: 25 " in text
+    assert "Validation PSMs: 10 " in text
+    assert "Test PSMs: 7 " in text
+    assert "Canonical peptide overlap: 0" in text
+    assert "Cross-split edit edges: 2 / 3 (66.67%)" in text
+    assert "Cross-split substring edges: 2 / 2 (100.00%)" in text
+    assert "synthetic warning" in text
+
+    # 2-way split with optional defaults renders skipped (target=0).
+    t_two = SplitTargets(train=30, val=10, test=0)
+    a_two = SplitAssignment(
+        peptide_splits=np.asarray([0, 0, 0, 1, 1, 0], dtype=np.int8),
+        unannotated_splits=np.empty(0, dtype=np.int8),
+        cluster_result=cr,
+        targets=t_two,
+    )
+    r_two = compute_split_report(
+        config=SplitConfig.from_args(split_ratios="90,10,0"),
+        graph=graph,
+        assignment=a_two,
+        canonical_lengths=lengths,
+        psm_weights=psm_weights,
+    )
+    assert r_two.splits["test"].output_file is None
+    assert "skipped (target=0)" in format_split_report(r_two)
+    json.dumps(r_two.to_dict(), allow_nan=False)
+
+
+def test_bool_guards_for_float_fields() -> None:
+    with pytest.raises(ValueError, match="ratios"):
+        SplitConfig(ratios=(True, 0.0, 0.0))  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="ratios"):
+        SplitConfig(ratios=(0.8, False, 0.2))  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="max_edit_distance"):
+        SplitConfig(max_edit_distance=False)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="max_cluster_fraction"):
+        SplitConfig(max_cluster_fraction=True)  # type: ignore[arg-type]
+
+    g = _make_graph(2, [])
+    with pytest.raises(ValueError, match="max_edit_distance"):
+        build_similarity_graph(
+            ["ACDEFG", "VWYRST"],
+            max_edit_distance=False,  # type: ignore[arg-type]
+        )
+    with pytest.raises(ValueError, match="max_cluster_fraction"):
+        cluster_peptides(
+            g,
+            np.asarray([5, 5], dtype=np.int64),
+            SplitTargets(train=5, val=5, test=0),
+            max_cluster_fraction=True,  # type: ignore[arg-type]
+        )
+
+
+def test_assign_clusters_l1_polish_sign_flip_move() -> None:
+    # With seed=8, shuffled order is [3, 0, 1, 2, 4] so greedy places
+    # weights [3, 3, 3, 3, 4] onto targets=(8, 8, 0) as (10, 6, 0),
+    # error=(+2, -2), max_err=2. Moving weight 3 (< 2*max_err=4) flips
+    # the error to (-1, +1), lowering L1 error from 4 to 2.
+    weights = np.asarray([3, 3, 3, 3, 4], dtype=np.int64)
+    cr = ClusterResult(
+        cluster_ids=np.arange(5, dtype=np.int32),
+        raw_connected_components=5,
+        raw_max_component_peptides=1,
+        raw_max_component_psms=4,
+        oversized_components_partitioned=0,
+        effective_max_cluster_psms=4,
+        effective_max_cluster_peptides=1,
+    )
+    targets = SplitTargets(train=8, val=8, test=0)
+    assignment = assign_clusters_to_splits(cr, weights, targets, seed=8)
+    actual_train = int(weights[assignment.peptide_splits == 0].sum())
+    actual_val = int(weights[assignment.peptide_splits == 1].sum())
+    assert actual_train == 7
+    assert actual_val == 9
+    assert abs(actual_train - 8) + abs(actual_val - 8) == 2
+
+
+def test_chunked_graph_and_cc_match_unchunked(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    peptides = [
+        "ACDEFG",
+        "ACDEFGH",
+        "ACDEFGHK",
+        "ACDEFGHR",
+        "ACDEFGHKM",
+        "ACDEFGHKR",
+        "ACDEFGIK",
+        "ACDEFGIM",
+        "VWYRSTGH",
+        "VWYRSTGHK",
+        "VWYRSTGHKM",
+        "VWYRSTGHR",
+        "VWYRSTGI",
+        "KMPVWYRS",
+        "KMPVWYRSAC",
+        "KMPVWYRST",
+    ]
+    g_ref = build_similarity_graph(
+        peptides,
+        max_edit_distance=0.25,
+        link_substrings=True,
+        min_substring_length=6,
+        max_exact_bucket=2,
+    )
+    weights = np.ones(len(peptides), dtype=np.int64)
+    targets = SplitTargets(train=12, val=2, test=2)
+    c_ref = cluster_peptides(g_ref, weights, targets, seed=42)
+
+    monkeypatch.setattr(splitting_mod, "_VERIFY_CHUNK_SIZE", 3)
+    monkeypatch.setattr(splitting_mod, "_CC_EDGE_CHUNK_SIZE", 2)
+    g_chk = build_similarity_graph(
+        peptides,
+        max_edit_distance=0.25,
+        link_substrings=True,
+        min_substring_length=6,
+        max_exact_bucket=2,
+    )
+    c_chk = cluster_peptides(g_chk, weights, targets, seed=42)
+
+    assert np.array_equal(g_chk.edge_u, g_ref.edge_u)
+    assert np.array_equal(g_chk.edge_v, g_ref.edge_v)
+    assert np.array_equal(g_chk.edge_kind, g_ref.edge_kind)
+    assert np.array_equal(c_chk.cluster_ids, c_ref.cluster_ids)
+
+    # Also verify chunked k > 6 string-verification substring path.
+    g_sub_ref = build_similarity_graph(
+        peptides,
+        max_edit_distance=0.0,
+        link_substrings=True,
+        min_substring_length=8,
+    )
+    monkeypatch.setattr(splitting_mod, "_VERIFY_CHUNK_SIZE", 2)
+    g_sub_chk = build_similarity_graph(
+        peptides,
+        max_edit_distance=0.0,
+        link_substrings=True,
+        min_substring_length=8,
+    )
+    assert np.array_equal(g_sub_chk.edge_u, g_sub_ref.edge_u)
+    assert np.array_equal(g_sub_chk.edge_v, g_sub_ref.edge_v)
+    assert np.array_equal(g_sub_chk.edge_kind, g_sub_ref.edge_kind)

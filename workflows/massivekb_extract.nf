@@ -2,7 +2,8 @@
  * Primary DSL2 workflow: download (or read local) MassIVE-KB PSM metadata,
  * partition into dataset-scoped run batches, stream-extract MS2 + optional
  * flanking MS1 spectra, merge into a single multi-source mzPeak (or MGF)
- * archive, and summarize outcomes.
+ * archive or split into sequence-disjoint train/val/test mzPeak archives,
+ * and summarize outcomes.
  */
 
 include { DOWNLOAD_METADATA } from '../modules/local/download_metadata/main'
@@ -10,7 +11,24 @@ include { FILTER_PSMS       } from '../modules/local/filter_psms/main'
 include { GROUP_TSV         } from '../modules/local/group_tsv/main'
 include { EXTRACT_RUN       } from '../modules/local/extract_run/main'
 include { MERGE_SPECTRA     } from '../modules/local/merge_spectra/main'
+include { SPLIT_SPECTRA     } from '../modules/local/split_spectra/main'
 include { SUMMARIZE_RUNS    } from '../modules/local/summarize_runs/main'
+
+def parseBoolParam(String flagName, Object rawVal) {
+    if (rawVal instanceof Boolean) {
+        return rawVal
+    }
+    if (rawVal instanceof CharSequence) {
+        def norm = rawVal.toString().trim().toLowerCase()
+        if (norm == 'true') {
+            return true
+        }
+        if (norm == 'false') {
+            return false
+        }
+    }
+    error "${flagName} must be true or false (got ${rawVal})."
+}
 
 workflow MASSIVEKB_EXTRACT {
     main:
@@ -89,10 +107,142 @@ workflow MASSIVEKB_EXTRACT {
         proteosafe_view  : params.proteosafe_view,
         ftp_host         : params.ftp_host,
         ftp_roots        : params.ftp_roots,
+        split_ratios     : params.split_ratios,
     ]
     string_params.each { k, v ->
         if (v != null && (v.toString().contains('\n') || v.toString().contains('\r') || v.toString().contains('\0'))) {
             error "Parameter --${k} must not contain control characters."
+        }
+    }
+
+    def split_dataset_flag = parseBoolParam('--split_dataset', params.split_dataset)
+    def split_enabled = (
+        split_dataset_flag ||
+        params.split_ratios != null ||
+        params.val_size != null ||
+        params.test_size != null
+    )
+    def effective_ratios_str = ''
+    def val_size_str = ''
+    def test_size_str = ''
+    def active_split_names = ['train', 'val', 'test']
+    def split_link_substrings_flag = true
+    if (split_enabled) {
+        if (params.output_format != 'mzpeak') {
+            error "Dataset splitting requires --output_format 'mzpeak' (got '${params.output_format}')."
+        }
+        if (params.annotation_column == null || params.annotation_column instanceof Boolean || params.annotation_column.toString().trim() == '') {
+            error "Dataset splitting requires a non-empty --annotation_column."
+        }
+        def has_ratios = params.split_ratios != null
+        def has_val = params.val_size != null
+        def has_test = params.test_size != null
+        if (has_ratios && (has_val || has_test)) {
+            error "Specify either --split_ratios or both --val_size and --test_size, not both."
+        }
+        if (has_val != has_test) {
+            error "Both --val_size and --test_size must be specified together for absolute split sizing."
+        }
+        def num_regex = '^(?:\\d+(?:\\.\\d*)?|\\.\\d+)(?:[eE][+-]?\\d+)?$'
+        def int_regex = '^-?\\d+$'
+        if (has_ratios) {
+            def raw_ratios = params.split_ratios.toString().trim()
+            def parts = raw_ratios.split('[,/:]', -1) as List
+            if (parts.size() != 3 || !parts.every { p -> p.toString().trim().matches(num_regex) }) {
+                error "Invalid --split_ratios '${raw_ratios}': expected three non-negative numbers (train,val,test)."
+            }
+            def vals = parts.collect { p -> p.toString().trim() as double }
+            if (!vals.every { v -> Double.isFinite(v) && v >= 0.0 }) {
+                error "Invalid --split_ratios '${raw_ratios}': values must be finite and non-negative."
+            }
+            def total = vals[0] + vals[1] + vals[2]
+            def is_fraction = vals.every { v -> v <= 1.0 } && Math.abs(total - 1.0) <= 1e-6
+            def is_percent = Math.abs(total - 100.0) <= 1e-4
+            if (!(is_fraction || is_percent)) {
+                error "--split_ratios must sum to 1.0 or 100.0 (got ${total} from '${raw_ratios}')."
+            }
+            if (vals[0] <= 0.0) {
+                error "--split_ratios train value must be > 0 (got '${raw_ratios}')."
+            }
+            if ((vals[1] + vals[2]) <= 0.0) {
+                error "--split_ratios must allocate > 0 to val or test (got '${raw_ratios}')."
+            }
+            effective_ratios_str = raw_ratios
+            def names = ['train', 'val', 'test']
+            active_split_names = [0, 1, 2].findAll { idx -> vals[idx] > 0.0 }.collect { idx -> names[idx] }
+        } else if (has_val && has_test) {
+            def raw_val = params.val_size.toString().trim()
+            def raw_test = params.test_size.toString().trim()
+            if (
+                params.val_size instanceof Boolean ||
+                params.test_size instanceof Boolean ||
+                !raw_val.matches(int_regex) ||
+                !raw_test.matches(int_regex)
+            ) {
+                error "--val_size and --test_size must be integers (got val_size=${params.val_size}, test_size=${params.test_size})."
+            }
+            def val_num = raw_val as long
+            def test_num = raw_test as long
+            if (val_num < 0L || test_num < 0L) {
+                error "--val_size and --test_size must be >= 0 (got val_size=${raw_val}, test_size=${raw_test})."
+            }
+            if ((val_num + test_num) <= 0L) {
+                error "At least one of --val_size or --test_size must be > 0 (got val_size=${raw_val}, test_size=${raw_test})."
+            }
+            val_size_str = raw_val
+            test_size_str = raw_test
+            active_split_names = ['train']
+            if (val_num > 0L) {
+                active_split_names << 'val'
+            }
+            if (test_num > 0L) {
+                active_split_names << 'test'
+            }
+        } else {
+            effective_ratios_str = '80,10,10'
+        }
+
+        if (
+            params.split_max_edit_distance == null ||
+            params.split_max_edit_distance instanceof Boolean ||
+            !params.split_max_edit_distance.toString().trim().matches(num_regex)
+        ) {
+            error "--split_max_edit_distance must be a number in [0, 1) (got ${params.split_max_edit_distance})."
+        }
+        def max_edit_val = params.split_max_edit_distance.toString().trim() as double
+        if (!Double.isFinite(max_edit_val) || max_edit_val < 0.0 || max_edit_val >= 1.0) {
+            error "--split_max_edit_distance must be in [0, 1) (got ${params.split_max_edit_distance})."
+        }
+        split_link_substrings_flag = parseBoolParam(
+            '--split_link_substrings',
+            params.split_link_substrings,
+        )
+        if (
+            params.split_min_substring_length == null ||
+            params.split_min_substring_length instanceof Boolean ||
+            !params.split_min_substring_length.toString().trim().matches(int_regex) ||
+            (params.split_min_substring_length.toString().trim() as long) < 1L
+        ) {
+            error "--split_min_substring_length must be >= 1 (got ${params.split_min_substring_length})."
+        }
+        if (
+            params.split_max_cluster_fraction == null ||
+            params.split_max_cluster_fraction instanceof Boolean ||
+            !params.split_max_cluster_fraction.toString().trim().matches(num_regex)
+        ) {
+            error "--split_max_cluster_fraction must be a number in (0, 1] (got ${params.split_max_cluster_fraction})."
+        }
+        def max_cluster_val = params.split_max_cluster_fraction.toString().trim() as double
+        if (!Double.isFinite(max_cluster_val) || max_cluster_val <= 0.0 || max_cluster_val > 1.0) {
+            error "--split_max_cluster_fraction must be in (0, 1] (got ${params.split_max_cluster_fraction})."
+        }
+        if (
+            params.split_seed == null ||
+            params.split_seed instanceof Boolean ||
+            !params.split_seed.toString().trim().matches(int_regex) ||
+            (params.split_seed.toString().trim() as long) < 0L
+        ) {
+            error "--split_seed must be a non-negative integer (got ${params.split_seed})."
         }
     }
 
@@ -136,16 +286,28 @@ workflow MASSIVEKB_EXTRACT {
     def filter_desc = filter_enabled
         ? "max ${params.max_psms_per_peptidoform} PSMs/peptidoform ion (seed=${effective_filter_seed}, passes=${params.filter_passes}, ProForma 2.0)"
         : 'disabled (all PSMs retained, ProForma 2.0 conversion enabled)'
+    def output_desc = split_enabled
+        ? "${effective_outdir}/${effective_prefix}_{${active_split_names.join(',')}}.mzpeak (split mzpeak)"
+        : "${effective_outdir}/${effective_prefix}.${params.output_format} (${params.output_format})"
     def banner_lines = [
         "=========================================================================",
         " MassIVE-KB Spectra Extractor v${workflow.manifest.version}",
         "=========================================================================",
         " Input          : ${input_desc}",
-        " Output         : ${effective_outdir}/${effective_prefix}.${params.output_format} (${params.output_format})",
+        " Output         : ${output_desc}",
         " Flanking MS1   : ${ms1_desc}",
         " PSM filtering  : ${filter_desc}",
         " Batching       : ${params.runs_per_task} runs/task, max ${params.max_download_forks} concurrent tasks",
     ]
+    if (split_enabled) {
+        def split_size_desc = effective_ratios_str
+            ? "ratios=${effective_ratios_str}"
+            : "val_size=${val_size_str}, test_size=${test_size_str}"
+        def sub_desc = split_link_substrings_flag
+            ? "on (min_len=${params.split_min_substring_length})"
+            : "off"
+        banner_lines << " Splitting      : ${split_size_desc}, max_edit=${params.split_max_edit_distance}, substrings=${sub_desc}, max_cluster=${params.split_max_cluster_fraction}, seed=${params.split_seed}"
+    }
     if (mirror_str) {
         banner_lines << " Local mirror   : ${mirror_str}"
     }
@@ -225,14 +387,35 @@ workflow MASSIVEKB_EXTRACT {
         cache_str,
     )
 
+    batch_spectra_ch = extracted.spectra.toList()
+    merge_input_ch   = split_enabled ? channel.empty() : batch_spectra_ch
+    split_input_ch   = split_enabled ? batch_spectra_ch : channel.empty()
+
     merged = MERGE_SPECTRA(
-        extracted.spectra.toList(),
+        merge_input_ch,
         params.output_format,
         effective_task_id,
         effective_prefix,
         params.ms1_flanking_scans,
         rt_window_str,
         params.compression_level,
+    )
+
+    split_res = SPLIT_SPECTRA(
+        split_input_ch,
+        effective_task_id,
+        effective_prefix,
+        params.ms1_flanking_scans,
+        rt_window_str,
+        params.compression_level,
+        effective_ratios_str,
+        val_size_str,
+        test_size_str,
+        params.split_max_edit_distance,
+        split_link_substrings_flag,
+        params.split_min_substring_length,
+        params.split_max_cluster_fraction,
+        params.split_seed,
     )
 
     summarized = SUMMARIZE_RUNS(
@@ -243,9 +426,11 @@ workflow MASSIVEKB_EXTRACT {
     )
 
     emit:
-    spectra         = merged.merged
+    spectra         = merged.merged.mix(split_res.splits)
     summary         = summarized.summary
     failed_csv      = summarized.failed_csv
     coverage_report = coverage_report_ch
     coverage_stats  = coverage_stats_ch
+    split_report    = split_res.report
+    split_stats     = split_res.stats
 }

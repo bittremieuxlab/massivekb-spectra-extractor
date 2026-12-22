@@ -59,7 +59,7 @@ def test_nextflow_lint_passes(tmp_path: Path) -> None:
             *(REPO_ROOT / "modules").rglob("*.nf"),
         ]
     )
-    assert len(nf_files) == 11
+    assert len(nf_files) == 12
     res = subprocess.run(
         [NEXTFLOW_BIN, "lint", *(str(p) for p in nf_files)],
         cwd=tmp_path,
@@ -757,3 +757,295 @@ def test_nextflow_rejects_unsafe_task_id_and_preserves_single_run_error(
         rows = list(csv.DictReader(fh))
     assert len(rows) == 1
     assert "ScanLookupError" in rows[0]["error_message"]
+
+
+def test_nextflow_split_dataset_relative_absolute_two_way_and_stub(
+    tmp_path: Path,
+) -> None:
+    mirror = tmp_path / "mirror"
+    run_rel = "MSV000080010/peak/split_run.mzML"
+    mzml_path = mirror / run_rel
+    mzml_path.parent.mkdir(parents=True)
+
+    # 12 canonical peptides across 20 PSMs (PTM, I/L, N/D, Q/E).
+    annotations = [
+        ("AAVVWWHHKR", 2),
+        ("AAVVWWHHKR", 3),
+        ("CCDDFFGGMR", 2),
+        ("CCDDFFGGM[Oxidation]R", 2),
+        ("EEGGHHKKPR", 2),
+        ("EEGGHHKKPR", 3),
+        ("FFMMNNGGAR", 2),
+        ("FFMMDNGGAR", 2),
+        ("GGPPQQRRST", 2),
+        ("GGPPEQRRST", 2),
+        ("HHSSVVWWAK", 2),
+        ("HHSSVVWWAK", 3),
+        ("KKTTYYCCDP", 2),
+        ("KKTTYYCCDP", 3),
+        ("LLAAFFGGMR", 2),
+        ("IIAAFFGGMR", 2),
+        ("MMWWDDHHKK", 2),
+        ("PPGGAAVVKR", 2),
+        ("RRSSTTGGHK", 2),
+        ("WWYYAAPPVR", 2),
+    ]
+    spectra: list[SyntheticSpectrum] = []
+    tsv_rows: list[tuple[str, str, str, str]] = []
+    scan_num = 1
+    rt = 10.0
+    for idx, (ann, chg) in enumerate(annotations):
+        ms1_id = f"scan={scan_num}"
+        spectra.append(
+            SyntheticSpectrum(
+                ms1_id,
+                1,
+                rt,
+                mzs=(400.0 + idx,),
+                intensities=(1e4,),
+            )
+        )
+        scan_num += 1
+        rt += 1.0
+        ms2_id = f"scan={scan_num}"
+        spectra.append(
+            SyntheticSpectrum(
+                ms2_id,
+                2,
+                rt,
+                precursor_ref=ms1_id,
+                precursor_mz=400.5 + idx,
+                precursor_charge=chg,
+                dissociation="HCD",
+                mzs=(150.0 + idx, 250.0 + idx),
+                intensities=(50.0, 80.0),
+            )
+        )
+        tsv_rows.append((run_rel, str(scan_num), ann, str(chg)))
+        scan_num += 1
+        rt += 1.0
+    # Trailing flanking MS1 for the final MS2 scan.
+    spectra.append(
+        SyntheticSpectrum(
+            f"scan={scan_num}",
+            1,
+            rt,
+            mzs=(500.0,),
+            intensities=(1e4,),
+        )
+    )
+    write_mzml(mzml_path, spectra, indexed=True)
+
+    tsv_path = tmp_path / "split_psms.tsv"
+    with tsv_path.open("w", encoding="utf-8", newline="") as handle:
+        writer = csv.writer(handle, delimiter="\t")
+        writer.writerow(["filename", "scan", "annotation", "charge"])
+        writer.writerows(tsv_rows)
+
+    # Default 80/10/10 relative split via --split_dataset.
+    rel_cwd = tmp_path / "rel_run"
+    rel_cwd.mkdir()
+    rel_out = rel_cwd / "results"
+    res_rel = _run_nextflow(
+        rel_cwd,
+        "--task_id",
+        "splitrel",
+        "--metadata_tsv",
+        str(tsv_path),
+        "--local_mirror_dir",
+        str(mirror),
+        "--ms1_flanking_scans",
+        "1",
+        "--split_dataset",
+        "--outdir",
+        str(rel_out),
+    )
+    assert res_rel.returncode == 0, res_rel.stdout + res_rel.stderr
+    assert sorted(p.name for p in rel_out.glob("*")) == [
+        "failed_processes.csv",
+        "massivekb_splitrel_test.mzpeak",
+        "massivekb_splitrel_train.mzpeak",
+        "massivekb_splitrel_val.mzpeak",
+        "processing_summary.txt",
+        "source_coverage_report.txt",
+        "source_coverage_stats.json",
+        "split_report.txt",
+        "split_stats.json",
+    ]
+    assert not (rel_out / "massivekb_splitrel.mzpeak").exists()
+    rel_stats = json.loads(
+        (rel_out / "split_stats.json").read_text(encoding="utf-8")
+    )
+    assert rel_stats["leakage"]["canonical_peptide_overlap"] == 0
+    total_actual = sum(
+        rel_stats["splits"][name]["actual_psms"]
+        for name in ("train", "val", "test")
+    )
+    assert total_actual == 20
+    assert rel_stats["splits"]["train"]["actual_psms"] == 16
+    assert rel_stats["splits"]["val"]["actual_psms"] == 2
+    assert rel_stats["splits"]["test"]["actual_psms"] == 2
+    assert "massivekb_splitrel_train.mzpeak" in res_rel.stdout
+    assert "massivekb_splitrel_val.mzpeak" in res_rel.stdout
+    assert "massivekb_splitrel_test.mzpeak" in res_rel.stdout
+    assert "split_report.txt" in res_rel.stdout
+    assert "Splits         :" in res_rel.stdout
+    assert "Peptides       :" in res_rel.stdout
+    assert "12 canonical" in res_rel.stdout
+    assert "Peptide len    :" in res_rel.stdout
+    assert "cross-split substring=" in res_rel.stdout
+
+    # 2-way absolute split (--val_size 2 --test_size 0).
+    two_cwd = tmp_path / "two_way_run"
+    two_cwd.mkdir()
+    two_out = two_cwd / "results"
+    res_two = _run_nextflow(
+        two_cwd,
+        "--task_id",
+        "splittwo",
+        "--metadata_tsv",
+        str(tsv_path),
+        "--local_mirror_dir",
+        str(mirror),
+        "--ms1_flanking_scans",
+        "1",
+        "--val_size",
+        "2",
+        "--test_size",
+        "0",
+        "--split_link_substrings",
+        "false",
+        "--outdir",
+        str(two_out),
+    )
+    assert res_two.returncode == 0, res_two.stdout + res_two.stderr
+    assert (two_out / "massivekb_splittwo_train.mzpeak").is_file()
+    assert (two_out / "massivekb_splittwo_val.mzpeak").is_file()
+    assert not (two_out / "massivekb_splittwo_test.mzpeak").exists()
+    two_stats = json.loads(
+        (two_out / "split_stats.json").read_text(encoding="utf-8")
+    )
+    assert two_stats["config"]["link_substrings"] is False
+    assert two_stats["leakage"]["canonical_peptide_overlap"] == 0
+    assert two_stats["splits"]["train"]["actual_psms"] == 18
+    assert two_stats["splits"]["val"]["actual_psms"] == 2
+    assert two_stats["splits"]["test"]["actual_psms"] == 0
+    assert "Peptides       :" in res_two.stdout
+    assert "Peptide len    :" in res_two.stdout
+    pep_len_line = next(
+        line
+        for line in res_two.stdout.splitlines()
+        if "Peptide len    :" in line
+    )
+    assert "train=" in pep_len_line
+    assert "val=" in pep_len_line
+    assert "test=" not in pep_len_line
+
+    # Stub run publishes split placeholders, report, and stats.
+    stub_cwd = tmp_path / "stub_split_run"
+    stub_cwd.mkdir()
+    stub_out = stub_cwd / "results"
+    res_stub = _run_nextflow(
+        stub_cwd,
+        "--task_id",
+        "splitstub",
+        "--split_dataset",
+        "--outdir",
+        str(stub_out),
+        "-stub-run",
+    )
+    assert res_stub.returncode == 0, res_stub.stdout + res_stub.stderr
+    assert sorted(p.name for p in stub_out.glob("*")) == [
+        "failed_processes.csv",
+        "massivekb_splitstub_test.mzpeak",
+        "massivekb_splitstub_train.mzpeak",
+        "massivekb_splitstub_val.mzpeak",
+        "processing_summary.txt",
+        "source_coverage_report.txt",
+        "source_coverage_stats.json",
+        "split_report.txt",
+        "split_stats.json",
+    ]
+
+    # Reusing a 3-way split outdir for a 2-way rerun omits stale test.
+    res_two_reuse = _run_nextflow(
+        rel_cwd,
+        "--task_id",
+        "splitrel",
+        "--metadata_tsv",
+        str(tsv_path),
+        "--local_mirror_dir",
+        str(mirror),
+        "--ms1_flanking_scans",
+        "1",
+        "--val_size",
+        "2",
+        "--test_size",
+        "0",
+        "--outdir",
+        str(rel_out),
+    )
+    assert res_two_reuse.returncode == 0, (
+        res_two_reuse.stdout + res_two_reuse.stderr
+    )
+    assert "massivekb_splitrel_train.mzpeak" in res_two_reuse.stdout
+    assert "massivekb_splitrel_val.mzpeak" in res_two_reuse.stdout
+    assert "massivekb_splitrel_test.mzpeak" not in res_two_reuse.stdout
+
+    # Reusing a split outdir for an unsplit run (--split_dataset false)
+    # ignores stale report.
+    res_unsplit_reuse = _run_nextflow(
+        rel_cwd,
+        "--task_id",
+        "splitrel",
+        "--metadata_tsv",
+        str(tsv_path),
+        "--local_mirror_dir",
+        str(mirror),
+        "--ms1_flanking_scans",
+        "1",
+        "--split_dataset",
+        "false",
+        "--outdir",
+        str(rel_out),
+    )
+    assert res_unsplit_reuse.returncode == 0, (
+        res_unsplit_reuse.stdout + res_unsplit_reuse.stderr
+    )
+    assert "massivekb_splitrel.mzpeak" in res_unsplit_reuse.stdout
+    assert "split_report.txt" not in res_unsplit_reuse.stdout
+    assert "Splits         :" not in res_unsplit_reuse.stdout
+    assert "Peptides       :" not in res_unsplit_reuse.stdout
+    assert "Peptide len    :" not in res_unsplit_reuse.stdout
+
+
+@pytest.mark.parametrize(
+    ("extra_args", "expected_msg"),
+    [
+        (["--split_dataset", "--output_format", "mgf"], "mzpeak"),
+        (
+            [
+                "--split_ratios",
+                "80,10,10",
+                "--val_size",
+                "5",
+                "--test_size",
+                "5",
+            ],
+            "not both",
+        ),
+        (["--val_size", "5"], "--test_size"),
+        (["--split_dataset", "--annotation_column="], "annotation_column"),
+        (["--split_dataset", "maybe"], "must be true or false"),
+        (["--split_ratios", "80,10,5"], "sum to 1.0 or 100.0"),
+    ],
+)
+def test_nextflow_split_upfront_validation_errors(
+    tmp_path: Path,
+    extra_args: list[str],
+    expected_msg: str,
+) -> None:
+    res = _run_nextflow(tmp_path, "--task_id", "badsplit", *extra_args)
+    assert res.returncode != 0
+    combined = res.stdout + res.stderr
+    assert expected_msg in combined, combined

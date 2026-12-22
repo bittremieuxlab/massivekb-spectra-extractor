@@ -12,8 +12,18 @@ import zipfile
 from pathlib import Path
 
 import pyarrow.parquet as pq
+import pytest
 from conftest import SyntheticSpectrum, write_mzml, write_mzxml
 from pyteomics import mgf
+
+from massivekb_extractor.cli import (
+    _build_split_spectra_parser,
+    split_spectra_main,
+)
+from massivekb_extractor.mzpeak_io import (
+    MzPeakBatchWriter,
+    SourceFileMetadata,
+)
 
 
 def _resolve_cli(cmd_name: str) -> str:
@@ -487,6 +497,7 @@ def test_all_clis_report_version(tmp_path: Path) -> None:
         "massivekb-group-tsv",
         "massivekb-extract-run",
         "massivekb-merge-spectra",
+        "massivekb-split-spectra",
         "massivekb-summarize-run",
     ):
         res = _run_cli(cmd, "--version", cwd=tmp_path)
@@ -789,3 +800,292 @@ def test_filter_psms_cli_end_to_end_and_group_convert_proforma(
     assert "Dataset coverage:" in summary_text
     assert "Run coverage:" in summary_text
     assert "Effective datasets:" in summary_text
+
+
+def _write_cli_split_mzpeak(
+    path: Path,
+    peptides: list[str],
+    *,
+    run_name: str = "cli_run",
+    with_ms1: bool = True,
+) -> Path:
+    """Write a small valid .mzpeak archive for CLI split tests."""
+    from conftest import make_test_record
+
+    sf = SourceFileMetadata(
+        name=f"{run_name}.mzML",
+        location=f"file:///MSV000080001/{run_name}.mzML",
+        run_id=f"MSV000080001/{run_name}.mzML",
+        file_format="mzml",
+        sha1="a" * 40,
+    )
+    records = []
+    spec_idx = 0
+    for idx, pep in enumerate(peptides):
+        ms1_idx: int | None = None
+        if with_ms1:
+            ms1_idx = spec_idx
+            records.append(
+                make_test_record(
+                    spectrum_index=ms1_idx,
+                    dataset_id="MSV000080001",
+                    run_id=sf.run_id,
+                    source_file=sf.name,
+                    scan_number=spec_idx + 1,
+                    ms_level=1,
+                    rt_sec=float(idx * 2 + 1),
+                    mzs=[400.0 + idx],
+                    intensities=[1e4],
+                )
+            )
+            spec_idx += 1
+        records.append(
+            make_test_record(
+                spectrum_index=spec_idx,
+                dataset_id="MSV000080001",
+                run_id=sf.run_id,
+                source_file=sf.name,
+                scan_number=spec_idx + 1,
+                ms_level=2,
+                rt_sec=float(idx * 2 + 2),
+                precursor_spectrum_index=ms1_idx,
+                precursor_mz=500.0 + idx,
+                precursor_charge=2 + (idx % 2),
+                annotation=pep,
+                mzs=[150.0, 250.0],
+                intensities=[50.0, 80.0],
+            )
+        )
+        spec_idx += 1
+
+    with MzPeakBatchWriter(
+        path,
+        run_name=run_name,
+        task_id="cli_task",
+    ) as writer:
+        writer.add_run(iter(records), source_file=sf)
+    return path
+
+
+def test_split_spectra_cli_single_and_multi_input(tmp_path: Path) -> None:
+    # Verify parser defaults match Spec Section 5.8.
+    parser = _build_split_spectra_parser()
+    parsed_defaults = parser.parse_args(["input.mzpeak"])
+    assert parsed_defaults.output_dir == Path(".")
+    assert parsed_defaults.output_prefix is None
+    assert parsed_defaults.split_ratios is None
+    assert parsed_defaults.val_size is None
+    assert parsed_defaults.test_size is None
+    assert parsed_defaults.max_edit_distance == 0.20
+    assert parsed_defaults.link_substrings is True
+    assert parsed_defaults.min_substring_length == 6
+    assert parsed_defaults.max_cluster_fraction == 0.005
+    assert parsed_defaults.seed == 42
+    assert parsed_defaults.ms1_flanking_scans is None
+    assert parsed_defaults.ms1_rt_window is None
+    assert parsed_defaults.task_id == "unknown"
+    assert parsed_defaults.compression_level == 3
+    assert parsed_defaults.report_output is None
+    assert parsed_defaults.stats_output is None
+
+    # 1) Single positional .mzpeak infers prefix from stem and defaults.
+    single_in = _write_cli_split_mzpeak(
+        tmp_path / "dataset.mzpeak",
+        [
+            "AAAAAAAA",
+            "CCCCCCCC",
+            "DDDDDDDD",
+            "EEEEEEEE",
+            "FFFFFFFF",
+            "GGGGGGGG",
+            "HHHHHHHH",
+            "KKKKKKKK",
+            "MMMMMMMM",
+            "PPPPPPPP",
+        ],
+    )
+    single_out = tmp_path / "single_out"
+    single_res = _run_cli(
+        "massivekb-split-spectra",
+        str(single_in),
+        "--output-dir",
+        str(single_out),
+        cwd=tmp_path,
+    )
+    assert single_res.returncode == 0, single_res.stderr
+    assert "Split 1 mzPeak archives" in single_res.stdout
+    assert "Peptides: 10 canonical (10 annotations," in single_res.stdout
+    assert "leakage: overlap=0," in single_res.stdout
+    for split_name in ("train", "val", "test"):
+        assert (single_out / f"dataset_{split_name}.mzpeak").is_file()
+    assert (single_out / "split_report.txt").is_file()
+    assert (single_out / "split_stats.json").is_file()
+    single_stats = json.loads(
+        (single_out / "split_stats.json").read_text(encoding="utf-8")
+    )
+    assert single_stats["input"]["total_ms2_psms"] == 10
+    assert single_stats["leakage"]["canonical_peptide_overlap"] == 0
+
+    # 2) --input-dir + explicit --output-prefix + exact targets +
+    #    --no-link-substrings + --max-edit-distance 0.0 + same-dir rerun.
+    multi_dir = tmp_path / "multi_dir"
+    multi_dir.mkdir()
+    _write_cli_split_mzpeak(
+        multi_dir / "part1.mzpeak",
+        ["AAAAAAAA", "AAAAAAAAR", "CCCCCCCC", "DDDDDDDD", "EEEEEEEE"],
+        run_name="part1",
+    )
+    _write_cli_split_mzpeak(
+        multi_dir / "part2.mzpeak",
+        ["FFFFFFFF", "GGGGGGGG", "HHHHHHHH", "KKKKKKKK", "MMMMMMMM"],
+        run_name="part2",
+    )
+    # Pre-seed output files inside multi_dir to verify exclusion when
+    # --input-dir == --output-dir.
+    for split_name in ("train", "val", "test"):
+        (multi_dir / f"cohort_{split_name}.mzpeak").write_bytes(b"stale")
+
+    custom_report = tmp_path / "custom" / "report.txt"
+    custom_stats = tmp_path / "custom" / "stats.json"
+    multi_res = _run_cli(
+        "massivekb-split-spectra",
+        "--input-dir",
+        str(multi_dir),
+        "--glob",
+        "part*.mzpeak",
+        "--output-dir",
+        str(multi_dir),
+        "--output-prefix",
+        "cohort",
+        "--val-size",
+        "3",
+        "--test-size",
+        "2",
+        "--max-edit-distance",
+        "0.0",
+        "--no-link-substrings",
+        "--min-substring-length",
+        "7",
+        "--max-cluster-fraction",
+        "0.5",
+        "--seed",
+        "123",
+        "--ms1-flanking-scans",
+        "1",
+        "--ms1-rt-window",
+        "120.0",
+        "--task-id",
+        "cli_task_id",
+        "--compression-level",
+        "1",
+        "--report-output",
+        str(custom_report),
+        "--stats-output",
+        str(custom_stats),
+        cwd=tmp_path,
+    )
+    assert multi_res.returncode == 0, multi_res.stderr
+    assert custom_report.is_file()
+    assert custom_stats.is_file()
+    multi_stats = json.loads(custom_stats.read_text(encoding="utf-8"))
+    assert multi_stats["splits"]["train"]["actual_psms"] == 5
+    assert multi_stats["splits"]["val"]["actual_psms"] == 3
+    assert multi_stats["splits"]["test"]["actual_psms"] == 2
+    assert multi_stats["config"]["link_substrings"] is False
+    assert multi_stats["config"]["max_edit_distance"] == 0.0
+    assert multi_stats["config"]["seed"] == 123
+
+    # Verify --input-dir == --output-dir without --glob excludes outputs.
+    multi_dir2 = tmp_path / "same_dir"
+    multi_dir2.mkdir()
+    _write_cli_split_mzpeak(
+        multi_dir2 / "batch_a.mzpeak",
+        ["AAAAAAAA", "CCCCCCCC", "DDDDDDDD", "EEEEEEEE", "FFFFFFFF"],
+        run_name="batch_a",
+    )
+    _write_cli_split_mzpeak(
+        multi_dir2 / "batch_b.mzpeak",
+        ["GGGGGGGG", "HHHHHHHH", "KKKKKKKK", "MMMMMMMM", "PPPPPPPP"],
+        run_name="batch_b",
+    )
+    for split_name in ("train", "val", "test"):
+        (multi_dir2 / f"out_{split_name}.mzpeak").write_bytes(b"not-a-zip")
+
+    same_dir_res = _run_cli(
+        "massivekb-split-spectra",
+        "--input-dir",
+        str(multi_dir2),
+        "--output-dir",
+        str(multi_dir2),
+        "--output-prefix",
+        "out",
+        "--val-size",
+        "2",
+        "--test-size",
+        "2",
+        cwd=tmp_path,
+    )
+    assert same_dir_res.returncode == 0, same_dir_res.stderr
+    same_stats = json.loads(
+        (multi_dir2 / "split_stats.json").read_text(encoding="utf-8")
+    )
+    assert same_stats["input"]["total_ms2_psms"] == 10
+
+    # 3) Error cases: missing --output-prefix, conflicting flags,
+    #    missing --test-size, and zero matching input files.
+    p1 = multi_dir / "part1.mzpeak"
+    p2 = multi_dir / "part2.mzpeak"
+
+    with pytest.raises((ValueError, SystemExit)):
+        split_spectra_main([str(p1), str(p2), "--output-dir", str(tmp_path)])
+
+    with pytest.raises((ValueError, SystemExit)):
+        split_spectra_main(
+            ["--input-dir", str(multi_dir), "--output-dir", str(tmp_path)]
+        )
+
+    with pytest.raises((ValueError, SystemExit)):
+        split_spectra_main(
+            [
+                str(single_in),
+                "--output-dir",
+                str(tmp_path),
+                "--split-ratios",
+                "80,10,10",
+                "--val-size",
+                "2",
+                "--test-size",
+                "2",
+            ]
+        )
+
+    with pytest.raises((ValueError, SystemExit)):
+        split_spectra_main(
+            [str(single_in), "--output-dir", str(tmp_path), "--val-size", "2"]
+        )
+
+    empty_dir = tmp_path / "empty_in"
+    empty_dir.mkdir()
+    with pytest.raises((ValueError, SystemExit)):
+        split_spectra_main(
+            [
+                "--input-dir",
+                str(empty_dir),
+                "--output-dir",
+                str(tmp_path),
+                "--output-prefix",
+                "empty",
+            ]
+        )
+
+    bad_cli = _run_cli(
+        "massivekb-split-spectra",
+        "--input-dir",
+        str(empty_dir),
+        "--output-dir",
+        str(tmp_path),
+        "--output-prefix",
+        "empty",
+        cwd=tmp_path,
+    )
+    assert bad_cli.returncode != 0

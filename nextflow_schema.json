@@ -224,6 +224,66 @@
         }
       }
     },
+    "dataset_splitting_options": {
+      "title": "Dataset splitting options",
+      "type": "object",
+      "description": "Optionally partition extracted mzPeak PSMs into sequence-disjoint, similarity-aware train/val/test archives.",
+      "properties": {
+        "split_dataset": {
+          "type": "boolean",
+          "default": false,
+          "description": "Enable sequence-disjoint train/val/test splitting (uses --split_ratios or defaults to 80,10,10)."
+        },
+        "split_ratios": {
+          "type": ["string", "null"],
+          "default": null,
+          "description": "Relative train,val,test ratios (e.g. '80,10,10', '80/10/10', or '0.8,0.1,0.1'); mutually exclusive with --val_size/--test_size."
+        },
+        "val_size": {
+          "type": ["integer", "null"],
+          "default": null,
+          "minimum": 0,
+          "description": "Absolute validation PSM target (must be paired with --test_size; 0 skips val output)."
+        },
+        "test_size": {
+          "type": ["integer", "null"],
+          "default": null,
+          "minimum": 0,
+          "description": "Absolute test PSM target (must be paired with --val_size; 0 skips test output)."
+        },
+        "split_max_edit_distance": {
+          "type": "number",
+          "default": 0.2,
+          "minimum": 0,
+          "exclusiveMaximum": 1,
+          "description": "Maximum normalized Levenshtein edit distance to link similar peptides (0 disables edit edges)."
+        },
+        "split_link_substrings": {
+          "type": "boolean",
+          "default": true,
+          "description": "Link exact nested missed-cleavage substrings across peptides during clustering."
+        },
+        "split_min_substring_length": {
+          "type": "integer",
+          "default": 6,
+          "minimum": 1,
+          "description": "Minimum shorter-peptide length for nested substring edges."
+        },
+        "split_max_cluster_fraction": {
+          "type": "number",
+          "default": 0.005,
+          "exclusiveMinimum": 0,
+          "maximum": 1,
+          "description": "Maximum cluster weight fraction cap before Louvain partitioning (1.0 disables partitioning)."
+        },
+        "split_seed": {
+          "type": "integer",
+          "default": 42,
+          "minimum": 0,
+          "description": "Non-negative random seed for deterministic dataset splitting."
+        }
+      }
+    },
     "resource_container_options": {
       "title": "Resource and container options",
       "type": "object",
@@ -264,6 +324,7 @@
     { "$ref": "#/$defs/tsv_column_options" },
     { "$ref": "#/$defs/psm_filtering_options" },
     { "$ref": "#/$defs/download_ftp_options" },
+    { "$ref": "#/$defs/dataset_splitting_options" },
     { "$ref": "#/$defs/resource_container_options" }
   ]
 }
