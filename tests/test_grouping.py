@@ -320,3 +320,96 @@ def test_group_tsv_project_columns_fails_fast_when_scan_column_missing(
             project_columns=True,
             scan_column="scan",
         )
+
+
+def test_group_tsv_converts_annotations_to_proforma_when_enabled(
+    tmp_path: Path,
+) -> None:
+    src = tmp_path / "mods.tsv"
+    _write_tsv(
+        src,
+        ["filename", "scan", "annotation", "charge", "extra"],
+        [
+            [
+                "MSV000080001/peak/r1.mzML",
+                "10",
+                "C+57.021M+15.995K",
+                "2",
+                "x",
+            ],
+            ["MSV000080001/peak/r1.mzML", "11", "+42.011PEPTIDE", "2", "y"],
+            [
+                "MSV000080001/peak/r1.mzML",
+                "12",
+                "C+57.021M+15.995K",
+                "3",
+                "z",
+            ],
+            ["MSV000080001/peak/r1.mzML", "13", "", "2", "empty"],
+            ["MSV000080001/peak/r1.mzML", "14", "   ", "2", "ws"],
+        ],
+    )
+    expected = [
+        "C[Carbamidomethyl]M[Oxidation]K",
+        "[Acetyl]-PEPTIDE",
+        "C[Carbamidomethyl]M[Oxidation]K",
+        "",
+        "   ",
+    ]
+    raw_expected = [
+        "C+57.021M+15.995K",
+        "+42.011PEPTIDE",
+        "C+57.021M+15.995K",
+        "",
+        "   ",
+    ]
+
+    # Default (convert_proforma=False) leaves annotations untouched.
+    out_default = tmp_path / "default"
+    entries_default = group_tsv(
+        src, group_column="filename", groups_dir=out_default
+    )
+    batch_default = out_default / f"{entries_default[0].batch_id}.tsv"
+    with batch_default.open("r", encoding="utf-8", newline="") as handle:
+        rows_default = list(csv.DictReader(handle, delimiter="\t"))
+    assert [r["annotation"] for r in rows_default] == raw_expected
+
+    # Both projected and non-projected modes convert when enabled.
+    for project in (False, True):
+        out_dir = tmp_path / f"proforma_proj_{project}"
+        entries = group_tsv(
+            src,
+            group_column="filename",
+            groups_dir=out_dir,
+            project_columns=project,
+            convert_proforma=True,
+        )
+        batch_file = out_dir / f"{entries[0].batch_id}.tsv"
+        with batch_file.open("r", encoding="utf-8", newline="") as handle:
+            rows = list(csv.DictReader(handle, delimiter="\t"))
+        assert [r["annotation"] for r in rows] == expected
+        if project:
+            assert list(rows[0].keys()) == [
+                "filename",
+                "scan",
+                "annotation",
+                "charge",
+                "usi_ms_run",
+            ]
+        else:
+            assert "extra" in rows[0]
+
+    # Absent annotation_column is ignored cleanly when enabled.
+    out_no_ann = tmp_path / "no_ann"
+    no_ann_src = tmp_path / "no_ann.tsv"
+    _write_tsv(
+        no_ann_src, ["filename", "scan"], [["MSV000080001/r.mzML", "1"]]
+    )
+    entries_no_ann = group_tsv(
+        no_ann_src,
+        group_column="filename",
+        groups_dir=out_no_ann,
+        annotation_column="annotation",
+        convert_proforma=True,
+    )
+    assert len(entries_no_ann) == 1

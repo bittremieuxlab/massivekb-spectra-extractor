@@ -14,6 +14,7 @@ from typing import Any
 import pyarrow as pa
 
 from massivekb_extractor import __version__
+from massivekb_extractor.filtering import DiversityWeights, filter_psms_tsv
 from massivekb_extractor.ftp import (
     DEFAULT_BACKOFF_SEC,
     DEFAULT_FTP_HOST,
@@ -167,6 +168,144 @@ def download_metadata_main(argv: list[str] | None = None) -> int:
     return 0
 
 
+def _build_filter_psms_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description=(
+            "Convert annotations to ProForma 2.0 and cap PSMs per "
+            "peptidoform ion for maximal source diversity."
+        )
+    )
+    _add_version_argument(parser)
+    parser.add_argument("tsv_file", type=Path, help="Input metadata TSV")
+    parser.add_argument(
+        "--output",
+        type=Path,
+        required=True,
+        help="Destination path for the filtered ProForma TSV",
+    )
+    parser.add_argument(
+        "--max-psms-per-peptidoform",
+        type=int,
+        default=1,
+        help="Max retained PSMs per (peptidoform, charge) ion (default: 1)",
+    )
+    parser.add_argument(
+        "--seed",
+        type=int,
+        default=42,
+        help="Deterministic integer seed (default: 42)",
+    )
+    parser.add_argument(
+        "--passes",
+        type=int,
+        default=3,
+        help="Maximum optimization passes (default: 3)",
+    )
+    parser.add_argument(
+        "--group-column",
+        default="filename",
+        help="TSV column identifying LC-MS run paths",
+    )
+    parser.add_argument(
+        "--annotation-column",
+        default="annotation",
+        help="TSV column containing peptide annotations",
+    )
+    parser.add_argument(
+        "--charge-column",
+        default="charge",
+        help="TSV column containing precursor charge values",
+    )
+    parser.add_argument(
+        "--normalize-paths",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Normalize remote paths before identifying runs/datasets",
+    )
+    parser.add_argument(
+        "--no-massive-path-rewrites",
+        action="store_true",
+        help="Disable MassIVE-KB dataset-specific FTP path rewrites",
+    )
+    parser.add_argument(
+        "--dataset-weight",
+        type=float,
+        default=2.0,
+        help="Global dataset diversity weight w_dataset (default: 2.0)",
+    )
+    parser.add_argument(
+        "--run-weight",
+        type=float,
+        default=1.0,
+        help="Global run diversity weight w_run (default: 1.0)",
+    )
+    parser.add_argument(
+        "--local-dataset-weight",
+        type=float,
+        default=2.0,
+        help="Per-peptidoform dataset weight u_dataset (default: 2.0)",
+    )
+    parser.add_argument(
+        "--local-run-weight",
+        type=float,
+        default=1.0,
+        help="Per-peptidoform run weight u_run (default: 1.0)",
+    )
+    parser.add_argument(
+        "--report-output",
+        type=Path,
+        default=None,
+        help="Optional output path for source_coverage_report.txt",
+    )
+    parser.add_argument(
+        "--stats-output",
+        type=Path,
+        default=None,
+        help="Optional output path for source_coverage_stats.json",
+    )
+    return parser
+
+
+def filter_psms_main(argv: list[str] | None = None) -> int:
+    """Filter PSMs for maximal source diversity from CLI arguments."""
+    _configure_logging()
+    _configure_arrow_threads()
+    args = _build_filter_psms_parser().parse_args(argv)
+    t0 = time.monotonic()
+    weights = DiversityWeights(
+        w_dataset=args.dataset_weight,
+        w_run=args.run_weight,
+        u_dataset=args.local_dataset_weight,
+        u_run=args.local_run_weight,
+    )
+    report = filter_psms_tsv(
+        tsv_file_path=args.tsv_file,
+        output_tsv_path=args.output,
+        max_psms_per_peptidoform=args.max_psms_per_peptidoform,
+        group_column=args.group_column,
+        annotation_column=args.annotation_column,
+        charge_column=args.charge_column,
+        seed=args.seed,
+        max_passes=args.passes,
+        normalize_paths=args.normalize_paths,
+        apply_massive_quirks=not args.no_massive_path_rewrites,
+        weights=weights,
+        report_path=args.report_output,
+        stats_json_path=args.stats_output,
+    )
+    elapsed = time.monotonic() - t0
+    print(
+        f"Filtered {report.psms_after}/{report.psms_before} PSMs "
+        f"({report.psm_retention_pct:.2f}%) across "
+        f"{report.datasets_after.covered_sources}/"
+        f"{report.datasets_after.total_sources} datasets "
+        f"({report.runs_after.covered_sources}/"
+        f"{report.runs_after.total_sources} runs) -> "
+        f"{args.output} ({elapsed:.1f}s)"
+    )
+    return 0
+
+
 def _build_group_tsv_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
@@ -220,6 +359,11 @@ def _build_group_tsv_parser() -> argparse.ArgumentParser:
         help="Optional TSV column with fallback charges ('' disables)",
     )
     parser.add_argument(
+        "--convert-proforma",
+        action="store_true",
+        help="Normalize peptide annotations to HUPO-PSI ProForma 2.0",
+    )
+    parser.add_argument(
         "--retry-failed",
         type=Path,
         default=None,
@@ -251,6 +395,7 @@ def group_tsv_main(argv: list[str] | None = None) -> int:
         scan_column=args.scan_column,
         annotation_column=args.annotation_column or None,
         charge_column=args.charge_column or None,
+        convert_proforma=args.convert_proforma,
         retry_failed_csv=args.retry_failed,
     )
     total_rows = sum(e.spectra_count for e in entries)
@@ -869,6 +1014,12 @@ def _build_summarize_run_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional Nextflow trace TSV to enrich failed error messages",
     )
+    parser.add_argument(
+        "--filter-stats",
+        type=Path,
+        default=None,
+        help="Optional source_coverage_stats.json from massivekb-filter-psms",
+    )
     return parser
 
 
@@ -905,6 +1056,7 @@ def summarize_run_main(argv: list[str] | None = None) -> int:
         failed_csv_path=args.failed_output,
         task_id=args.task_id,
         trace_path=args.trace_file,
+        filter_stats_path=args.filter_stats,
     )
     print(
         f"Summary for {report.task_id}: "

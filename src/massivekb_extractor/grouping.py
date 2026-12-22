@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Protocol, TextIO
 
 from massivekb_extractor.ftp import extract_dataset_id, normalize_remote_path
+from massivekb_extractor.proforma import to_proforma
 
 
 class _CsvWriter(Protocol):
@@ -210,6 +211,7 @@ def group_tsv(
     scan_column: str = "scan",
     annotation_column: str | None = "annotation",
     charge_column: str | None = "charge",
+    convert_proforma: bool = False,
     retry_failed_csv: str | Path | None = None,
     write_buffer_bytes: int = _DEFAULT_WRITE_BUFFER_BYTES,
 ) -> list[GroupManifestEntry]:
@@ -244,6 +246,10 @@ def group_tsv(
         If True and standard PSM columns (``filename``, ``scan``,
         ``annotation``, ``charge``) exist, emit only those columns plus
         ``usi_ms_run`` to shrink intermediate TSVs.
+    convert_proforma : bool, default=False
+        If True and ``annotation_column`` is present in the output,
+        normalize non-blank peptide annotations to HUPO-PSI ProForma
+        2.0 with per-call memoization.
     retry_failed_csv : str or Path, optional
         If provided, include only rows whose normalized path appears in
         the ``filename`` (or legacy ``mzml_file``) column of this
@@ -415,6 +421,14 @@ def group_tsv(
                     if group_column in out_header
                     else -1
                 )
+                ann_out_pos = (
+                    out_header.index(annotation_column)
+                    if convert_proforma
+                    and annotation_column
+                    and annotation_column in out_header
+                    else -1
+                )
+                proforma_cache: dict[str, str] = {}
 
                 for row in reader:
                     if not row or col_idx >= len(row):
@@ -440,6 +454,15 @@ def group_tsv(
                         out_row = list(row)
                         if normalize_paths:
                             out_row[col_idx] = key
+
+                    if 0 <= ann_out_pos < len(out_row):
+                        raw_ann = out_row[ann_out_pos]
+                        if raw_ann and raw_ann.strip():
+                            cached_ann = proforma_cache.get(raw_ann)
+                            if cached_ann is None:
+                                cached_ann = to_proforma(raw_ann)
+                                proforma_cache[raw_ann] = cached_ann
+                            out_row[ann_out_pos] = cached_ann
 
                     row_bytes = sum(map(len, out_row)) + 64 * len(out_row) + 64
                     buffers.setdefault(batch_id, []).append(out_row)

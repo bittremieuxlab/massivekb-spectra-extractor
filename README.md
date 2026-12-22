@@ -30,8 +30,20 @@ nextflow run . -profile test,docker --container_image massivekb-spectra-extracto
 nextflow run . --help
 
 # Default: MS2 spectra in a single combined multi-source mzPeak archive
-# (batched at 10 runs per dataset task)
+# (ProForma 2.0 annotations, max 1 diverse PSM per peptidoform ion,
+# batched at 10 runs per dataset task)
 nextflow run . --task_id YOUR_MASSIVE_TASK_ID
+
+# Keep up to 5 diverse PSMs per (peptidoform, charge) ion with a custom seed
+nextflow run . \
+    --task_id YOUR_MASSIVE_TASK_ID \
+    --max_psms_per_peptidoform 5 \
+    --filter_seed 42
+
+# Disable PSM capping (keep all PSMs; ProForma 2.0 conversion stays enabled)
+nextflow run . \
+    --task_id YOUR_MASSIVE_TASK_ID \
+    --max_psms_per_peptidoform 0
 
 # Include flanking MS1 spectra (up to 2 before & 2 after each MS2 within +/-30 s)
 # with a persistent write-through download cache for fast reruns
@@ -85,6 +97,9 @@ nextflow run . \
 | `--output_format` | `mzpeak` | `mzpeak` (MS1 + MS2, default) or `mgf` (MS2 only) |
 | `--ms1_flanking_scans` | `0` | Max flanking MS1 spectra on each side of each target MS2 (`0` disables count selection) |
 | `--ms1_rt_window` | `null` | Retention-time half-window in seconds around each target MS2 (`null` disables RT window; intersects with `--ms1_flanking_scans` when both are set) |
+| `--max_psms_per_peptidoform` | `1` | Max retained PSMs per unique `(peptidoform, charge)` ion selected for maximal dataset and run diversity (`0` or `null` disables capping while keeping ProForma 2.0 conversion active) |
+| `--filter_seed` | `42` | Deterministic integer RNG seed for tie-breaking and within-run PSM sampling |
+| `--filter_passes` | `3` | Max diversity optimization passes (greedy initialization plus block coordinate ascent sweeps) |
 | `--runs_per_task` | `10` | Max runs from the same dataset packed into each parallel `EXTRACT_RUN` batch task (10–15 recommended on HPC clusters) |
 | `--max_download_forks` | `10` | Maximum concurrent `EXTRACT_RUN` batch tasks |
 | `--max_retries` | `3` | Nextflow retries on transient failures (exit `75` or scheduler OOM/timeout) |
@@ -113,6 +128,7 @@ See [`nextflow_schema.json`](nextflow_schema.json) or run `nextflow run . --help
 │   └── massivekb_extract.nf        # Primary DSL2 workflow and parameter validation
 ├── modules/local/                  # Modular Nextflow processes invoking massivekb-* CLIs
 │   ├── download_metadata/main.nf
+│   ├── filter_psms/main.nf
 │   ├── group_tsv/main.nf
 │   ├── extract_run/main.nf
 │   ├── merge_spectra/main.nf
@@ -127,8 +143,11 @@ See [`nextflow_schema.json`](nextflow_schema.json) or run `nextflow run . --help
 ```mermaid
 flowchart TD
     T["--task_id (MassIVE-KB)"] --> DL["DOWNLOAD_METADATA"]
-    M["--metadata_tsv (local)"] --> GRP["GROUP_TSV"]
-    DL --> GRP
+    M["--metadata_tsv (local)"] --> FILT["FILTER_PSMS (optional, default k=1)"]
+    DL --> FILT
+    FILT -->|"filtered ProForma TSV"| GRP["GROUP_TSV"]
+    FILT -.->|"source_coverage_stats.json"| SUM["SUMMARIZE_RUNS"]
+    FILT --> COV["source_coverage_report.txt & .json"]
 
     GRP -->|"dataset-scoped batches (--runs_per_task)"| E1["EXTRACT_RUN (Batch 1)"]
     GRP --> E2["EXTRACT_RUN (Batch 2)"]
@@ -144,7 +163,7 @@ flowchart TD
     E2 --> MERGE
     EN --> MERGE
 
-    E1 -.->|"batch stats"| SUM["SUMMARIZE_RUNS"]
+    E1 -.->|"batch stats"| SUM
     E2 -.-> SUM
     EN -.-> SUM
     GRP -.->|"manifest.tsv"| SUM
@@ -154,10 +173,11 @@ flowchart TD
 ```
 
 1. **`DOWNLOAD_METADATA`**: Fetches the MassIVE-KB PSM metadata table for `--task_id` (skipped when `--metadata_tsv` is supplied).
-2. **`GROUP_TSV`**: Deduplicates LC-MS runs, optionally filters to `--retry_failed`, and partitions runs into dataset-scoped batches (`--runs_per_task`) along with a `manifest.tsv`.
-3. **`EXTRACT_RUN`** *(parallel)*: Processes up to `--max_download_forks` batches concurrently—checking `--local_mirror_dir` and `--download_cache_dir` before FTP—and extracts target MS2 spectra plus optional flanking MS1 scans. Per-run errors are isolated so one bad file does not abort the rest of its batch.
-4. **`MERGE_SPECTRA`**: Combines all extracted batches into a single `<output_prefix>.mzpeak` (or `.mgf`) archive.
-5. **`SUMMARIZE_RUNS`**: Writes `processing_summary.txt` and `failed_processes.csv` (which can be passed to `--retry_failed` to reprocess only failed runs).
+2. **`FILTER_PSMS`** *(optional, active when `--max_psms_per_peptidoform > 0`, default `1`)*: Normalizes peptide annotations to HUPO-PSI ProForma 2.0, caps retained PSMs per unique `(peptidoform, charge)` ion via coupled submodular source-diversity optimization, and publishes `source_coverage_report.txt` and `source_coverage_stats.json` (also available standalone via `massivekb-filter-psms`). Skipped when `--max_psms_per_peptidoform` is `0` or `null`.
+3. **`GROUP_TSV`**: Converts annotations to ProForma 2.0 (`--convert-proforma`, guaranteeing ProForma 2.0 output even when capping is disabled), deduplicates LC-MS runs, optionally filters to `--retry_failed`, and partitions runs into dataset-scoped batches (`--runs_per_task`) along with a `manifest.tsv`.
+4. **`EXTRACT_RUN`** *(parallel)*: Processes up to `--max_download_forks` batches concurrently—checking `--local_mirror_dir` and `--download_cache_dir` before FTP—and extracts target MS2 spectra plus optional flanking MS1 scans. Per-run errors are isolated so one bad file does not abort the rest of its batch.
+5. **`MERGE_SPECTRA`**: Combines all extracted batches into a single `<output_prefix>.mzpeak` (or `.mgf`) archive.
+6. **`SUMMARIZE_RUNS`**: Writes `processing_summary.txt` (including a source-coverage section when `FILTER_PSMS` ran) and `failed_processes.csv` (which can be passed to `--retry_failed` to reprocess only failed runs).
 
 ## Output Format (mzPeak)
 
@@ -174,6 +194,8 @@ By default, the pipeline writes a single HUPO-PSI mzPeak v0.9.0 archive (`<outpu
 | `spectra_data.parquet` | m/z and intensity values for profile spectra (omitted if none are present). |
 
 > **Reader note:** Because spectra from multiple LC-MS runs are combined into one archive, retention times are per-run rather than globally monotonic; filter by `opt_source_file_id` before performing time-axis queries.
+>
+> **Annotation & coverage notes:** Peptide annotations in `opt_annotation` (and MGF `SEQ`) are always normalized to HUPO-PSI ProForma 2.0 using UNIMOD names with signed `[+delta]` / `[-delta]` mass-shift fallback, keeping precursor charge separate in `opt_psm_charge` (never `/charge`). When PSM filtering is active (`--max_psms_per_peptidoform >= 1`), the pipeline also publishes before/after diversity reports as `source_coverage_report.txt` and `source_coverage_stats.json` in `--outdir`.
 
 ## Testing & Linting
 

@@ -6,6 +6,7 @@ process SUMMARIZE_RUNS {
     path manifest
     path stats_files, stageAs: 'stats/*'
     val task_id
+    path filter_stats
 
     output:
     path "processing_summary.txt", emit: summary
@@ -14,6 +15,8 @@ process SUMMARIZE_RUNS {
     script:
     def q_manifest = manifest.toString().replace("'", "'\"'\"'")
     def q_tid = task_id.toString().replace("'", "'\"'\"'")
+    def q_fstats = filter_stats ? filter_stats.toString().replace("'", "'\"'\"'") : ""
+    def filter_stats_arg = filter_stats ? "--filter-stats '${q_fstats}'" : ""
     """
     mkdir -p stats
     massivekb-summarize-run \
@@ -21,7 +24,8 @@ process SUMMARIZE_RUNS {
         --stats-dir stats \
         --task-id '${q_tid}' \
         --summary-output processing_summary.txt \
-        --failed-output failed_processes.csv
+        --failed-output failed_processes.csv \
+        ${filter_stats_arg}
     """
 
     stub:

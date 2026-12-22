@@ -92,6 +92,7 @@ def test_summary_reports_partial_failures_and_enriches_from_trace(
     assert "Target PSMs requested: 17" in summary_text
     assert "MS2 spectra extracted: 10" in summary_text
     assert "MS1 spectra extracted: 14" in summary_text
+    assert "=== SOURCE COVERAGE (FILTERING) ===" not in summary_text
 
     # Multiline quoted error message must round-trip via DictReader.
     with failed_csv.open("r", encoding="utf-8", newline="") as handle:
@@ -265,3 +266,117 @@ def test_summary_skips_corrupt_stats_json_instead_of_crashing(
     )
     assert rep.succeeded_runs == 0
     assert rep.failed_runs == 1
+
+
+def test_summary_appends_source_coverage_section_when_filter_stats_provided(
+    tmp_path: Path,
+) -> None:
+    manifest = tmp_path / "manifest.tsv"
+    _write_manifest(manifest, [("group_a", "MSV000080001/a.mzML", 6)])
+    stats_a = tmp_path / "group_a.stats.json"
+    stats_a.write_text(
+        json.dumps(
+            {
+                "group_id": "group_a",
+                "filename": "MSV000080001/a.mzML",
+                "ms2_count": 6,
+                "ms1_count": 2,
+                "total_spectra": 8,
+            }
+        ),
+        encoding="utf-8",
+    )
+    filter_stats = tmp_path / "source_coverage_stats.json"
+    filter_stats.write_text(
+        json.dumps(
+            {
+                "max_psms_per_peptidoform": 2,
+                "psms_before": 10,
+                "psms_after": 6,
+                "psm_retention_pct": 60.0,
+                "unique_peptidoform_ions": 4,
+                "datasets_before": {
+                    "total_sources": 3,
+                    "covered_sources": 3,
+                    "coverage_pct": 100.0,
+                    "effective_count": 1.5,
+                    "gini_coefficient": 0.4,
+                    "normalized_entropy": 0.6,
+                },
+                "datasets_after": {
+                    "total_sources": 3,
+                    "covered_sources": 2,
+                    "coverage_pct": 66.6666667,
+                    "effective_count": 2.0,
+                    "gini_coefficient": 0.0,
+                    "normalized_entropy": 1.0,
+                },
+                "runs_before": {
+                    "total_sources": 5,
+                    "covered_sources": 5,
+                    "coverage_pct": 100.0,
+                    "effective_count": 3.0,
+                    "gini_coefficient": 0.3,
+                    "normalized_entropy": 0.7,
+                },
+                "runs_after": {
+                    "total_sources": 5,
+                    "covered_sources": 4,
+                    "coverage_pct": 80.0,
+                    "effective_count": 3.8,
+                    "gini_coefficient": 0.1,
+                    "normalized_entropy": 0.9,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    summary_path = tmp_path / "processing_summary.txt"
+    generate_summary_and_failures(
+        manifest_path=manifest,
+        stats_paths=[stats_a],
+        summary_path=summary_path,
+        failed_csv_path=tmp_path / "failed.csv",
+        task_id="cov_task",
+        filter_stats_path=filter_stats,
+    )
+    text = summary_path.read_text(encoding="utf-8")
+    assert "=== SOURCE COVERAGE (FILTERING) ===" in text
+    assert "Max PSMs per peptidoform: 2" in text
+    assert "PSMs retained: 6/10 (60.00%)" in text
+    assert "Unique peptidoform ions: 4" in text
+    assert "Dataset coverage: 2/3 (66.67%)" in text
+    assert "Run coverage: 4/5 (80.00%)" in text
+    assert "Effective datasets: 1.50 -> 2.00" in text
+
+    # Malformed or incomplete filter stats JSON is skipped cleanly.
+    for idx, payload in enumerate(("{corrupt", "{}", "[]")):
+        bad = tmp_path / f"bad_filter_{idx}.json"
+        bad.write_text(payload, encoding="utf-8")
+        bad_summary = tmp_path / f"bad_summary_{idx}.txt"
+        generate_summary_and_failures(
+            manifest_path=manifest,
+            stats_paths=[stats_a],
+            summary_path=bad_summary,
+            failed_csv_path=tmp_path / f"bad_failed_{idx}.csv",
+            task_id="cov_bad",
+            filter_stats_path=bad,
+        )
+        assert "=== SOURCE COVERAGE (FILTERING) ===" not in (
+            bad_summary.read_text(encoding="utf-8")
+        )
+
+    # Missing path is also skipped cleanly.
+    missing_summary = tmp_path / "missing_summary.txt"
+    generate_summary_and_failures(
+        manifest_path=manifest,
+        stats_paths=[stats_a],
+        summary_path=missing_summary,
+        failed_csv_path=tmp_path / "missing_failed.csv",
+        task_id="cov_missing",
+        filter_stats_path=tmp_path / "does_not_exist.json",
+    )
+    assert "=== SOURCE COVERAGE (FILTERING) ===" not in (
+        missing_summary.read_text(encoding="utf-8")
+    )

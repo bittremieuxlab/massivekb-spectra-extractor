@@ -46,6 +46,7 @@ Issues = "https://github.com/bittremieux-lab/massivekb-spectra-extractor/issues"
 
 [project.scripts]
 massivekb-download-metadata = "massivekb_extractor.cli:download_metadata_main"
+massivekb-filter-psms = "massivekb_extractor.cli:filter_psms_main"
 massivekb-group-tsv = "massivekb_extractor.cli:group_tsv_main"
 massivekb-extract-run = "massivekb_extractor.cli:extract_run_main"
 massivekb-merge-spectra = "massivekb_extractor.cli:merge_spectra_main"

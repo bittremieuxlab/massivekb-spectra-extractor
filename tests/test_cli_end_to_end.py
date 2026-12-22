@@ -483,6 +483,7 @@ def test_all_clis_report_version(tmp_path: Path) -> None:
 
     for cmd in (
         "massivekb-download-metadata",
+        "massivekb-filter-psms",
         "massivekb-group-tsv",
         "massivekb-extract-run",
         "massivekb-merge-spectra",
@@ -595,3 +596,196 @@ def test_extract_run_emit_failure_stats_preserves_single_run_error(
     assert stats["succeeded_runs"] == 0
     assert stats["failed_runs"] == 1
     assert "ScanLookupError" in stats["runs"][0]["error_message"]
+
+
+def test_filter_psms_cli_end_to_end_and_group_convert_proforma(
+    tmp_path: Path,
+) -> None:
+    raw_tsv = tmp_path / "raw_psms.tsv"
+    with raw_tsv.open("w", encoding="utf-8", newline="") as handle:
+        writer = csv.writer(handle, delimiter="\t")
+        writer.writerow(["filename", "scan", "annotation", "charge"])
+        writer.writerow(
+            [
+                "/MSV000083508/ccms_peak_centroided/r1.mzML",
+                "10",
+                "C+57.021M+15.995K",
+                "2",
+            ]
+        )
+        writer.writerow(
+            [
+                "MSV000083508/ccms_peak/r1.mzML",
+                "11",
+                "C+57.021M+15.995K",
+                "2",
+            ]
+        )
+        writer.writerow(
+            [
+                "MSV000080002/peak/r2.mzML",
+                "20",
+                "C+57.021M+15.995K",
+                "2",
+            ]
+        )
+        writer.writerow(
+            [
+                "MSV000080002/peak/r2.mzML",
+                "21",
+                "+42.011PEPTIDE",
+                "3",
+            ]
+        )
+
+    filtered_tsv = tmp_path / "filtered_psms.tsv"
+    report_txt = tmp_path / "source_coverage_report.txt"
+    stats_json = tmp_path / "source_coverage_stats.json"
+    f_res = _run_cli(
+        "massivekb-filter-psms",
+        str(raw_tsv),
+        "--output",
+        str(filtered_tsv),
+        "--max-psms-per-peptidoform",
+        "1",
+        "--seed",
+        "42",
+        "--passes",
+        "3",
+        "--group-column",
+        "filename",
+        "--annotation-column",
+        "annotation",
+        "--charge-column",
+        "charge",
+        "--normalize-paths",
+        "--dataset-weight",
+        "2.0",
+        "--run-weight",
+        "1.0",
+        "--local-dataset-weight",
+        "2.0",
+        "--local-run-weight",
+        "1.0",
+        "--report-output",
+        str(report_txt),
+        "--stats-output",
+        str(stats_json),
+        cwd=tmp_path,
+    )
+    assert f_res.returncode == 0, f_res.stderr
+    assert "Filtered" in f_res.stdout
+    assert "2/4" in f_res.stdout
+
+    with filtered_tsv.open("r", encoding="utf-8", newline="") as handle:
+        f_rows = list(csv.DictReader(handle, delimiter="\t"))
+    assert len(f_rows) == 2
+    assert {r["annotation"] for r in f_rows} == {
+        "C[Carbamidomethyl]M[Oxidation]K",
+        "[Acetyl]-PEPTIDE",
+    }
+
+    assert report_txt.is_file()
+    assert "SOURCE COVERAGE & DIVERSITY REPORT" in report_txt.read_text(
+        encoding="utf-8"
+    )
+    stats = json.loads(stats_json.read_text(encoding="utf-8"))
+    assert stats["max_psms_per_peptidoform"] == 1
+    assert stats["psms_before"] == 4
+    assert stats["psms_after"] == 2
+    assert stats["unique_peptidoform_ions"] == 2
+
+    # Verify --no-normalize-paths preserves unmerged run aliases.
+    raw_out = tmp_path / "filtered_raw_paths.tsv"
+    raw_stats_json = tmp_path / "raw_source_coverage_stats.json"
+    n_res = _run_cli(
+        "massivekb-filter-psms",
+        str(raw_tsv),
+        "--output",
+        str(raw_out),
+        "--stats-output",
+        str(raw_stats_json),
+        "--no-normalize-paths",
+        "--no-massive-path-rewrites",
+        cwd=tmp_path,
+    )
+    assert n_res.returncode == 0, n_res.stderr
+    with raw_out.open("r", encoding="utf-8", newline="") as handle:
+        raw_rows = list(csv.DictReader(handle, delimiter="\t"))
+    assert len(raw_rows) == 2
+    assert stats["runs_before"]["total_sources"] == 2
+    raw_stats = json.loads(raw_stats_json.read_text(encoding="utf-8"))
+    assert raw_stats["runs_before"]["total_sources"] == 3
+
+    # Downstream massivekb-group-tsv --convert-proforma on raw TSV.
+    raw_groups = tmp_path / "raw_groups"
+    raw_manifest = tmp_path / "raw_manifest.tsv"
+    g_raw = _run_cli(
+        "massivekb-group-tsv",
+        str(raw_tsv),
+        "filename",
+        str(raw_groups),
+        "--manifest",
+        str(raw_manifest),
+        "--project-columns",
+        "--normalize-paths",
+        "--convert-proforma",
+        cwd=tmp_path,
+    )
+    assert g_raw.returncode == 0, g_raw.stderr
+    grouped_anns: list[str] = []
+    for batch_file in sorted(raw_groups.glob("*.tsv")):
+        with batch_file.open("r", encoding="utf-8", newline="") as handle:
+            grouped_anns.extend(
+                r["annotation"] for r in csv.DictReader(handle, delimiter="\t")
+            )
+    assert set(grouped_anns) == {
+        "C[Carbamidomethyl]M[Oxidation]K",
+        "[Acetyl]-PEPTIDE",
+    }
+
+    # Downstream massivekb-group-tsv + summarize-run --filter-stats.
+    groups_dir = tmp_path / "groups"
+    manifest = tmp_path / "manifest.tsv"
+    g_res = _run_cli(
+        "massivekb-group-tsv",
+        str(filtered_tsv),
+        "filename",
+        str(groups_dir),
+        "--manifest",
+        str(manifest),
+        "--project-columns",
+        "--convert-proforma",
+        cwd=tmp_path,
+    )
+    assert g_res.returncode == 0, g_res.stderr
+
+    stats_dir = tmp_path / "stats"
+    stats_dir.mkdir()
+    summary_txt = tmp_path / "processing_summary.txt"
+    failed_csv = tmp_path / "failed_processes.csv"
+    s_res = _run_cli(
+        "massivekb-summarize-run",
+        "--manifest",
+        str(manifest),
+        "--stats-dir",
+        str(stats_dir),
+        "--task-id",
+        "filter_task",
+        "--summary-output",
+        str(summary_txt),
+        "--failed-output",
+        str(failed_csv),
+        "--filter-stats",
+        str(stats_json),
+        cwd=tmp_path,
+    )
+    assert s_res.returncode == 0, s_res.stderr
+    summary_text = summary_txt.read_text(encoding="utf-8")
+    assert "=== SOURCE COVERAGE (FILTERING) ===" in summary_text
+    assert "Max PSMs per peptidoform: 1" in summary_text
+    assert "PSMs retained: 2/4 (50.00%)" in summary_text
+    assert "Unique peptidoform ions: 2" in summary_text
+    assert "Dataset coverage:" in summary_text
+    assert "Run coverage:" in summary_text
+    assert "Effective datasets:" in summary_text

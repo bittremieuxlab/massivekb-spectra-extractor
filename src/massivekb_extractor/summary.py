@@ -174,6 +174,69 @@ def _ingest_stats_files(
     return ok_by_gid, ok_by_file, err_by_gid, err_by_file
 
 
+def _load_filter_coverage_lines(
+    filter_stats_path: Path | None,
+) -> list[str]:
+    """Format optional filtering coverage stats for the summary."""
+    if filter_stats_path is None or not filter_stats_path.is_file():
+        return []
+    try:
+        data = json.loads(filter_stats_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        logger.warning(
+            "Skipping unreadable filter stats file %s: %s",
+            filter_stats_path,
+            exc,
+        )
+        return []
+    if not isinstance(data, dict):
+        logger.warning(
+            "Skipping non-object filter stats file %s", filter_stats_path
+        )
+        return []
+    try:
+        ds_before = data["datasets_before"]
+        ds_after = data["datasets_after"]
+        runs_after = data["runs_after"]
+        if not (
+            isinstance(ds_before, dict)
+            and isinstance(ds_after, dict)
+            and isinstance(runs_after, dict)
+        ):
+            raise TypeError("source distribution blocks must be objects")
+        max_psms = int(data["max_psms_per_peptidoform"])
+        psms_before = int(data["psms_before"])
+        psms_after = int(data["psms_after"])
+        retention_pct = float(data["psm_retention_pct"])
+        unique_ions = int(data["unique_peptidoform_ions"])
+        ds_covered = int(ds_after["covered_sources"])
+        ds_total = int(ds_after["total_sources"])
+        ds_cov_pct = float(ds_after["coverage_pct"])
+        run_covered = int(runs_after["covered_sources"])
+        run_total = int(runs_after["total_sources"])
+        run_cov_pct = float(runs_after["coverage_pct"])
+        eff_ds_before = float(ds_before["effective_count"])
+        eff_ds_after = float(ds_after["effective_count"])
+    except (KeyError, TypeError, ValueError) as exc:
+        logger.warning(
+            "Skipping invalid filter stats file %s: %s",
+            filter_stats_path,
+            exc,
+        )
+        return []
+
+    return [
+        "",
+        "=== SOURCE COVERAGE (FILTERING) ===",
+        f"Max PSMs per peptidoform: {max_psms}",
+        f"PSMs retained: {psms_after}/{psms_before} ({retention_pct:.2f}%)",
+        f"Unique peptidoform ions: {unique_ions}",
+        f"Dataset coverage: {ds_covered}/{ds_total} ({ds_cov_pct:.2f}%)",
+        f"Run coverage: {run_covered}/{run_total} ({run_cov_pct:.2f}%)",
+        f"Effective datasets: {eff_ds_before:.2f} -> {eff_ds_after:.2f}",
+    ]
+
+
 def generate_summary_and_failures(
     manifest_path: str | Path,
     stats_paths: Sequence[str | Path],
@@ -181,6 +244,7 @@ def generate_summary_and_failures(
     failed_csv_path: str | Path,
     task_id: str,
     trace_path: str | Path | None = None,
+    filter_stats_path: str | Path | None = None,
 ) -> SummaryReport:
     """Build ``processing_summary.txt`` and ``failed_processes.csv``.
 
@@ -206,6 +270,9 @@ def generate_summary_and_failures(
     trace_path : str or Path, optional
         Optional Nextflow trace TSV used to enrich failed rows from
         crashed task workdirs.
+    filter_stats_path : str or Path, optional
+        Optional ``source_coverage_stats.json`` emitted by
+        ``filter_psms_tsv`` to append a source-coverage section.
 
     Returns
     -------
@@ -285,6 +352,12 @@ def generate_summary_and_failures(
         lines.append("=== FAILED RUNS ===")
         for gid, filename, _, count in failed_rows:
             lines.append(f"{gid}\t{filename}\t({count} target PSMs)")
+
+    lines.extend(
+        _load_filter_coverage_lines(
+            Path(filter_stats_path) if filter_stats_path is not None else None
+        )
+    )
 
     s_path = Path(summary_path)
     s_path.parent.mkdir(parents=True, exist_ok=True)

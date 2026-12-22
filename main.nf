@@ -35,6 +35,11 @@ def helpMessage() {
       --annotation_column              Optional annotation column (default: annotation)
       --charge_column                  Optional fallback charge column (default: charge)
 
+    PSM Diversity Filtering:
+      --max_psms_per_peptidoform       Max PSMs per (peptidoform, charge) ion; 0/null disables (default: 1)
+      --filter_seed                    RNG seed for tie-breaking and PSM sampling (default: 42)
+      --filter_passes                  Max diversity optimization passes (default: 3)
+
     Batching, Download, Caching & Retry:
       --runs_per_task                  Max runs per dataset batch task (default: 10)
       --max_download_forks             Max concurrent EXTRACT_RUN batch tasks (default: 10)
@@ -78,8 +83,10 @@ def logCompletionSummary() {
     def effective_prefix = params.output_prefix ?: "massivekb_${effective_task_id}"
     def outdir_str = params.outdir ? params.outdir.toString() : "results_${effective_task_id}"
     def stats = [:]
+    def coverage_report_exists = false
     try {
-        def summary_file = file(outdir_str).resolve('processing_summary.txt')
+        def outdir_path = file(outdir_str)
+        def summary_file = outdir_path.resolve('processing_summary.txt')
         if (summary_file.isFile()) {
             summary_file.readLines('UTF-8').each { line ->
                 def sep = line.indexOf(':')
@@ -88,6 +95,7 @@ def logCompletionSummary() {
                 }
             }
         }
+        coverage_report_exists = outdir_path.resolve('source_coverage_report.txt').isFile()
     } catch (Exception _ignored) {
         // Non-fatal: e.g. remote object store or stub run.
     }
@@ -103,8 +111,17 @@ def logCompletionSummary() {
         def target_str = stats['Target PSMs requested'] ? "; ${stats['Target PSMs requested']} target PSMs" : ''
         done_lines << " Spectra        : ${stats['MS2 spectra extracted']} MS2, ${stats['MS1 spectra extracted']} MS1 (${stats['Total spectra extracted']} total${target_str})"
     }
+    if (stats['Dataset coverage']) {
+        def retained_str = stats['PSMs retained'] ? "${stats['PSMs retained']} PSMs retained; " : ''
+        def run_cov_str = stats['Run coverage'] ? ", runs ${stats['Run coverage']}" : ''
+        def eff_str = stats['Effective datasets'] ? "; effective datasets ${stats['Effective datasets']}" : ''
+        done_lines << " Coverage       : ${retained_str}datasets ${stats['Dataset coverage']}${run_cov_str}${eff_str}"
+    }
     done_lines << " Outputs        : ${outdir_str}/${effective_prefix}.${params.output_format}"
     done_lines << "                  ${outdir_str}/processing_summary.txt"
+    if (coverage_report_exists) {
+        done_lines << "                  ${outdir_str}/source_coverage_report.txt"
+    }
     if (failed_n > 0) {
         done_lines << " Failures       : ${outdir_str}/failed_processes.csv"
         done_lines << "                  Re-run with --retry_failed ${outdir_str}/failed_processes.csv"

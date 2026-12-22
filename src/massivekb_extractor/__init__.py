@@ -9,6 +9,13 @@ try:
 except PackageNotFoundError:  # pragma: no cover
     __version__ = "0.2.0"
 
+from massivekb_extractor.filtering import (
+    DiversityWeights,
+    FilterCoverageReport,
+    SourceDistributionStats,
+    filter_psms_tsv,
+    format_coverage_report,
+)
 from massivekb_extractor.ftp import (
     DownloadError,
     DownloadResult,
@@ -33,6 +40,7 @@ from massivekb_extractor.mzpeak_io import (
     merge_mzpeak_files,
     write_mzpeak_file,
 )
+from massivekb_extractor.proforma import to_proforma
 from massivekb_extractor.proteosafe import (
     MetadataDownloadError,
     download_proteosafe_metadata,
@@ -43,15 +51,18 @@ from massivekb_extractor.summary import (
 )
 
 __all__ = [
+    "DiversityWeights",
     "DownloadError",
     "DownloadResult",
     "FTPDownloader",
+    "FilterCoverageReport",
     "GroupManifestEntry",
     "MS1SelectionConfig",
     "MetadataDownloadError",
     "MzPeakBatchWriter",
     "PermanentDownloadError",
     "ScanLookupError",
+    "SourceDistributionStats",
     "SourceFileMetadata",
     "SpectrumRecord",
     "SummaryReport",
@@ -61,11 +72,14 @@ __all__ = [
     "download_proteosafe_metadata",
     "extract_run_spectra",
     "fetch_spectrum_file",
+    "filter_psms_tsv",
+    "format_coverage_report",
     "generate_summary_and_failures",
     "group_tsv",
     "iter_run_spectra",
     "merge_mgf_files",
     "merge_mzpeak_files",
+    "to_proforma",
     "write_mgf_file",
     "write_mzpeak_file",
 ]

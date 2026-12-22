@@ -108,6 +108,30 @@
         }
       }
     },
+    "psm_filtering_options": {
+      "title": "PSM diversity filtering options",
+      "type": "object",
+      "description": "Cap retained PSMs per unique (ProForma 2.0 peptidoform, charge) while maximizing dataset and run source diversity. ProForma 2.0 conversion remains enabled even when capping is disabled.",
+      "properties": {
+        "max_psms_per_peptidoform": {
+          "type": ["integer", "null"],
+          "default": 1,
+          "minimum": 0,
+          "description": "Maximum retained PSMs per unique (peptidoform, charge) ion (0 or null disables capping while keeping ProForma 2.0 conversion active)."
+        },
+        "filter_seed": {
+          "type": "integer",
+          "default": 42,
+          "description": "Deterministic integer RNG seed used for tie-breaking and within-run PSM sampling."
+        },
+        "filter_passes": {
+          "type": "integer",
+          "default": 3,
+          "minimum": 1,
+          "description": "Maximum optimization passes (Pass 1 greedy initialization plus block coordinate ascent refinement sweeps)."
+        }
+      }
+    },
     "download_ftp_options": {
       "title": "Batching, download, caching, and FTP options",
       "type": "object",
@@ -238,6 +262,7 @@
     { "$ref": "#/$defs/input_output_options" },
     { "$ref": "#/$defs/ms1_selection_options" },
     { "$ref": "#/$defs/tsv_column_options" },
+    { "$ref": "#/$defs/psm_filtering_options" },
     { "$ref": "#/$defs/download_ftp_options" },
     { "$ref": "#/$defs/resource_container_options" }
   ]

@@ -33,6 +33,7 @@ process GROUP_TSV {
         --runs-per-task ${runs_per_task} \
         --normalize-paths \
         --project-columns \
+        --convert-proforma \
         --scan-column '${q_scan_col}' \
         ${ann_arg} \
         ${chg_arg} \

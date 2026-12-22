@@ -6,6 +6,7 @@
  */
 
 include { DOWNLOAD_METADATA } from '../modules/local/download_metadata/main'
+include { FILTER_PSMS       } from '../modules/local/filter_psms/main'
 include { GROUP_TSV         } from '../modules/local/group_tsv/main'
 include { EXTRACT_RUN       } from '../modules/local/extract_run/main'
 include { MERGE_SPECTRA     } from '../modules/local/merge_spectra/main'
@@ -40,6 +41,16 @@ workflow MASSIVEKB_EXTRACT {
     }
     if ((params.runs_per_task as int) < 1) {
         error "--runs_per_task must be >= 1 (got ${params.runs_per_task})."
+    }
+    if (params.max_psms_per_peptidoform != null && (params.max_psms_per_peptidoform as int) < 0) {
+        error "--max_psms_per_peptidoform must be >= 0 or null (got ${params.max_psms_per_peptidoform})."
+    }
+    if (params.filter_seed == null || params.filter_seed instanceof Boolean) {
+        error "--filter_seed must be an integer (got ${params.filter_seed})."
+    }
+    def effective_filter_seed = params.filter_seed as long
+    if ((params.filter_passes as int) < 1) {
+        error "--filter_passes must be >= 1 (got ${params.filter_passes})."
     }
     if ((params.intermediate_compression_level as int) < 1 || (params.intermediate_compression_level as int) > 22) {
         error "--intermediate_compression_level must be in 1..22 (got ${params.intermediate_compression_level})."
@@ -103,6 +114,10 @@ workflow MASSIVEKB_EXTRACT {
     }
     def ann_col = params.annotation_column ?: ''
     def chg_col = params.charge_column ?: ''
+    def filter_enabled = (params.max_psms_per_peptidoform != null && (params.max_psms_per_peptidoform as int) > 0)
+    if (filter_enabled && (!ann_col.toString().trim() || !chg_col.toString().trim())) {
+        error "--max_psms_per_peptidoform requires both --annotation_column and --charge_column (or set --max_psms_per_peptidoform 0 to disable filtering)."
+    }
     def retry_failed_file = params.retry_failed
         ? file(params.retry_failed, checkIfExists: true)
         : []
@@ -118,6 +133,9 @@ workflow MASSIVEKB_EXTRACT {
         ms1_parts << "+/-${params.ms1_rt_window} s"
     }
     def ms1_desc = ms1_parts ? ms1_parts.join(', ') : 'disabled (MS2 only)'
+    def filter_desc = filter_enabled
+        ? "max ${params.max_psms_per_peptidoform} PSMs/peptidoform ion (seed=${effective_filter_seed}, passes=${params.filter_passes}, ProForma 2.0)"
+        : 'disabled (all PSMs retained, ProForma 2.0 conversion enabled)'
     def banner_lines = [
         "=========================================================================",
         " MassIVE-KB Spectra Extractor v${workflow.manifest.version}",
@@ -125,6 +143,7 @@ workflow MASSIVEKB_EXTRACT {
         " Input          : ${input_desc}",
         " Output         : ${effective_outdir}/${effective_prefix}.${params.output_format} (${params.output_format})",
         " Flanking MS1   : ${ms1_desc}",
+        " PSM filtering  : ${filter_desc}",
         " Batching       : ${params.runs_per_task} runs/task, max ${params.max_download_forks} concurrent tasks",
     ]
     if (mirror_str) {
@@ -149,8 +168,30 @@ workflow MASSIVEKB_EXTRACT {
             params.http_max_retries,
         ).metadata_tsv
 
+    if (filter_enabled) {
+        filtered = FILTER_PSMS(
+            metadata_ch,
+            params.group_column,
+            ann_col,
+            chg_col,
+            params.max_psms_per_peptidoform as int,
+            effective_filter_seed,
+            params.filter_passes as int,
+            params.massive_path_rewrites,
+        )
+        group_input_ch = filtered.filtered_tsv
+        filter_stats_input = filtered.coverage_stats
+        coverage_report_ch = filtered.coverage_report
+        coverage_stats_ch = filtered.coverage_stats
+    } else {
+        group_input_ch = metadata_ch
+        filter_stats_input = []
+        coverage_report_ch = channel.empty()
+        coverage_stats_ch = channel.empty()
+    }
+
     grouped = GROUP_TSV(
-        metadata_ch,
+        group_input_ch,
         params.group_column,
         params.scan_column,
         ann_col,
@@ -198,10 +239,13 @@ workflow MASSIVEKB_EXTRACT {
         grouped.manifest,
         extracted.stats.toList(),
         effective_task_id,
+        filter_stats_input,
     )
 
     emit:
-    spectra    = merged.merged
-    summary    = summarized.summary
-    failed_csv = summarized.failed_csv
+    spectra         = merged.merged
+    summary         = summarized.summary
+    failed_csv      = summarized.failed_csv
+    coverage_report = coverage_report_ch
+    coverage_stats  = coverage_stats_ch
 }

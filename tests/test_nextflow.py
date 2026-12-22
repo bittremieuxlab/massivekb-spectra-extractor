@@ -59,7 +59,7 @@ def test_nextflow_lint_passes(tmp_path: Path) -> None:
             *(REPO_ROOT / "modules").rglob("*.nf"),
         ]
     )
-    assert len(nf_files) == 10
+    assert len(nf_files) == 11
     res = subprocess.run(
         [NEXTFLOW_BIN, "lint", *(str(p) for p in nf_files)],
         cwd=tmp_path,
@@ -87,6 +87,8 @@ def test_nextflow_stub_run_default_and_custom_outdir(tmp_path: Path) -> None:
         "failed_processes.csv",
         "massivekb_stubdef.mzpeak",
         "processing_summary.txt",
+        "source_coverage_report.txt",
+        "source_coverage_stats.json",
     ]
 
     # Explicit --outdir overrides the default destination.
@@ -105,6 +107,30 @@ def test_nextflow_stub_run_default_and_custom_outdir(tmp_path: Path) -> None:
     assert sorted(p.name for p in outdir.glob("*")) == [
         "failed_processes.csv",
         "massivekb_stub123.mzpeak",
+        "processing_summary.txt",
+        "source_coverage_report.txt",
+        "source_coverage_stats.json",
+    ]
+
+    # Uncapped mode (--max_psms_per_peptidoform 0) skips FILTER_PSMS.
+    uncapped_cwd = tmp_path / "uncapped_run"
+    uncapped_cwd.mkdir()
+    res_uncapped = _run_nextflow(
+        uncapped_cwd,
+        "--task_id",
+        "stub0",
+        "--max_psms_per_peptidoform",
+        "0",
+        "-stub-run",
+    )
+    assert res_uncapped.returncode == 0, (
+        res_uncapped.stdout + res_uncapped.stderr
+    )
+    assert sorted(
+        p.name for p in (uncapped_cwd / "results_stub0").glob("*")
+    ) == [
+        "failed_processes.csv",
+        "massivekb_stub0.mzpeak",
         "processing_summary.txt",
     ]
 
@@ -382,12 +408,324 @@ def test_nextflow_help_skips_completion_summary(tmp_path: Path) -> None:
     assert "Pipeline completed" not in res_help.stdout
 
 
+def _read_mzpeak_ms2_psms(
+    mzpeak_path: Path,
+) -> list[tuple[str, str | None, int | None]]:
+    """Return sorted ``(opt_usi, opt_annotation, opt_psm_charge)``
+    MS2 rows.
+    """
+    with zipfile.ZipFile(mzpeak_path, "r") as zf:
+        spec_tbl = pq.read_table(
+            io.BytesIO(zf.read("spectra_metadata.parquet"))
+        )
+    return sorted(
+        (str(rec["opt_usi"]), rec["opt_annotation"], rec["opt_psm_charge"])
+        for rec in spec_tbl.to_pylist()
+        if rec["ms_level"] == 2
+    )
+
+
+def test_nextflow_diverse_filtering_proforma_and_uncapped_mode(
+    tmp_path: Path,
+) -> None:
+    mirror = tmp_path / "mirror"
+    r1a = "MSV000085129/peak/run1a.mzML"
+    r1b = "MSV000085129/peak/run1b.mzML"
+    r2a = "MSV000080002/peak/run2a.mzML"
+    for rel in (r1a, r1b, r2a):
+        (mirror / rel).parent.mkdir(parents=True, exist_ok=True)
+
+    write_mzml(
+        mirror / r1a,
+        [
+            SyntheticSpectrum(
+                "scan=1", 1, 10.0, mzs=(400.0,), intensities=(1e4,)
+            ),
+            SyntheticSpectrum(
+                "scan=2",
+                2,
+                11.0,
+                precursor_ref="scan=1",
+                precursor_mz=450.2,
+                precursor_charge=2,
+                mzs=(150.1,),
+                intensities=(50.0,),
+            ),
+            SyntheticSpectrum(
+                "scan=3",
+                2,
+                12.0,
+                precursor_ref="scan=1",
+                precursor_mz=450.2,
+                precursor_charge=2,
+                mzs=(160.1,),
+                intensities=(60.0,),
+            ),
+            SyntheticSpectrum(
+                "scan=4",
+                2,
+                13.0,
+                precursor_ref="scan=1",
+                precursor_mz=300.5,
+                precursor_charge=3,
+                mzs=(170.1,),
+                intensities=(70.0,),
+            ),
+        ],
+        indexed=True,
+    )
+    write_mzml(
+        mirror / r1b,
+        [
+            SyntheticSpectrum(
+                "scan=1", 1, 20.0, mzs=(410.0,), intensities=(1e4,)
+            ),
+            SyntheticSpectrum(
+                "scan=2",
+                2,
+                21.0,
+                precursor_ref="scan=1",
+                precursor_mz=450.2,
+                precursor_charge=2,
+                mzs=(180.1,),
+                intensities=(80.0,),
+            ),
+            SyntheticSpectrum(
+                "scan=3",
+                2,
+                22.0,
+                precursor_ref="scan=1",
+                precursor_mz=450.2,
+                precursor_charge=2,
+                mzs=(190.1,),
+                intensities=(90.0,),
+            ),
+        ],
+        indexed=True,
+    )
+    write_mzml(
+        mirror / r2a,
+        [
+            SyntheticSpectrum(
+                "scan=1", 1, 30.0, mzs=(420.0,), intensities=(1e4,)
+            ),
+            SyntheticSpectrum(
+                "scan=2",
+                2,
+                31.0,
+                precursor_ref="scan=1",
+                precursor_mz=450.2,
+                precursor_charge=2,
+                mzs=(200.1,),
+                intensities=(100.0,),
+            ),
+        ],
+        indexed=True,
+    )
+
+    raw_tsv = tmp_path / "skewed_psms.tsv"
+    raw_ann = "+42.011PEPTIDEC+57.021K"
+    expected_proforma = "[Acetyl]-PEPTIDEC[Carbamidomethyl]K"
+    with raw_tsv.open("w", encoding="utf-8", newline="") as handle:
+        writer = csv.writer(handle, delimiter="\t")
+        writer.writerow(["filename", "scan", "annotation", "charge"])
+        writer.writerow([r1a, "2", raw_ann, "2"])
+        writer.writerow([r1a, "3", raw_ann, "2"])
+        writer.writerow([r1b, "2", raw_ann, "2"])
+        writer.writerow([r1b, "3", raw_ann, "2"])
+        writer.writerow([r2a, "2", raw_ann, "2"])
+        writer.writerow([r1a, "4", raw_ann, "3"])
+
+    common_args = [
+        "--metadata_tsv",
+        str(raw_tsv),
+        "--local_mirror_dir",
+        str(mirror),
+        "--runs_per_task",
+        "10",
+        "--ftp_host",
+        "127.0.0.1",
+        "--ftp_timeout",
+        "1",
+        "--ftp_max_retries",
+        "1",
+        "--max_retries",
+        "1",
+    ]
+
+    # Run 1: default cap (k = 1) emits ProForma 2.0 and coverage files.
+    dir1 = tmp_path / "run_k1"
+    dir1.mkdir()
+    out1 = dir1 / "results"
+    res1 = _run_nextflow(
+        dir1,
+        "--task_id",
+        "div1",
+        *common_args,
+        "--outdir",
+        str(out1),
+    )
+    assert res1.returncode == 0, res1.stdout + res1.stderr
+    assert "Coverage       :" in res1.stdout
+    assert "source_coverage_report.txt" in res1.stdout
+    assert (out1 / "source_coverage_report.txt").is_file()
+    assert (out1 / "source_coverage_stats.json").is_file()
+    sum1 = (out1 / "processing_summary.txt").read_text(encoding="utf-8")
+    assert "=== SOURCE COVERAGE (FILTERING) ===" in sum1
+
+    rows1 = _read_mzpeak_ms2_psms(out1 / "massivekb_div1.mzpeak")
+    assert len(rows1) == 2
+    assert {r[1] for r in rows1} == {expected_proforma}
+    assert sorted(r[2] for r in rows1 if r[2] is not None) == [2, 3]
+
+    # Run 2: k = 2 selects 2 z=2 PSMs spanning both datasets (100% cov).
+    dir2 = tmp_path / "run_k2"
+    dir2.mkdir()
+    out2 = dir2 / "results"
+    res2 = _run_nextflow(
+        dir2,
+        "--task_id",
+        "div2",
+        "--max_psms_per_peptidoform",
+        "2",
+        *common_args,
+        "--outdir",
+        str(out2),
+    )
+    assert res2.returncode == 0, res2.stdout + res2.stderr
+    stats2 = json.loads(
+        (out2 / "source_coverage_stats.json").read_text(encoding="utf-8")
+    )
+    assert stats2["max_psms_per_peptidoform"] == 2
+    assert stats2["psms_before"] == 6
+    assert stats2["psms_after"] == 3
+    assert stats2["datasets_after"]["covered_sources"] == 2
+    assert stats2["datasets_after"]["total_sources"] == 2
+    assert stats2["datasets_after"]["coverage_pct"] == 100.0
+
+    rows2 = _read_mzpeak_ms2_psms(out2 / "massivekb_div2.mzpeak")
+    assert len(rows2) == 3
+    assert {r[1] for r in rows2} == {expected_proforma}
+    z2_usis = [r[0] for r in rows2 if r[2] == 2]
+    assert len(z2_usis) == 2
+    assert {u.split(":")[1] for u in z2_usis} == {
+        "MSV000085129",
+        "MSV000080002",
+    }
+
+    # Verify --retry_failed determinism: hide r1b, fail, then retry.
+    hidden_r1b = tmp_path / "hidden_run1b.mzML"
+    (mirror / r1b).rename(hidden_r1b)
+    dir2_part = tmp_path / "run_k2_part"
+    dir2_part.mkdir()
+    out2_part = dir2_part / "results"
+    res2_part = _run_nextflow(
+        dir2_part,
+        "--task_id",
+        "div2",
+        "--max_psms_per_peptidoform",
+        "2",
+        *common_args,
+        "--outdir",
+        str(out2_part),
+    )
+    assert res2_part.returncode == 0, res2_part.stdout + res2_part.stderr
+    with (out2_part / "failed_processes.csv").open(
+        "r", encoding="utf-8", newline=""
+    ) as fh:
+        failed_rows = list(csv.DictReader(fh))
+    assert len(failed_rows) == 1
+    assert failed_rows[0]["filename"] == r1b
+
+    hidden_r1b.rename(mirror / r1b)
+    dir2_retry = tmp_path / "run_k2_retry"
+    dir2_retry.mkdir()
+    out2_retry = dir2_retry / "results"
+    res2_retry = _run_nextflow(
+        dir2_retry,
+        "--task_id",
+        "div2",
+        "--max_psms_per_peptidoform",
+        "2",
+        "--retry_failed",
+        str(out2_part / "failed_processes.csv"),
+        *common_args,
+        "--outdir",
+        str(out2_retry),
+    )
+    assert res2_retry.returncode == 0, res2_retry.stdout + res2_retry.stderr
+    rows2_combined = sorted(
+        _read_mzpeak_ms2_psms(out2_part / "massivekb_div2.mzpeak")
+        + _read_mzpeak_ms2_psms(out2_retry / "massivekb_div2.mzpeak")
+    )
+    assert rows2_combined == rows2
+
+    # Run 3: k = 0 extracts all 6 PSMs, skips reports, keeps ProForma.
+    dir3 = tmp_path / "run_k0"
+    dir3.mkdir()
+    out3 = dir3 / "results"
+    res3 = _run_nextflow(
+        dir3,
+        "--task_id",
+        "div0",
+        "--max_psms_per_peptidoform",
+        "0",
+        *common_args,
+        "--outdir",
+        str(out3),
+    )
+    assert res3.returncode == 0, res3.stdout + res3.stderr
+    assert not (out3 / "source_coverage_report.txt").exists()
+    assert not (out3 / "source_coverage_stats.json").exists()
+    sum3 = (out3 / "processing_summary.txt").read_text(encoding="utf-8")
+    assert "=== SOURCE COVERAGE (FILTERING) ===" not in sum3
+
+    rows3 = _read_mzpeak_ms2_psms(out3 / "massivekb_div0.mzpeak")
+    assert len(rows3) == 6
+    assert {r[1] for r in rows3} == {expected_proforma}
+    assert sorted(r[2] for r in rows3 if r[2] is not None) == [
+        2,
+        2,
+        2,
+        2,
+        2,
+        3,
+    ]
+
+
 def test_nextflow_rejects_unsafe_task_id_and_preserves_single_run_error(
     tmp_path: Path,
 ) -> None:
     bad_res = _run_nextflow(tmp_path, "--task_id", "../bad")
     assert bad_res.returncode != 0
     assert "Invalid --task_id" in bad_res.stdout + bad_res.stderr
+
+    # Default cap k = 1 fails fast when --annotation_column is empty.
+    ann_res = _run_nextflow(
+        tmp_path,
+        "--task_id",
+        "badann",
+        "--annotation_column=",
+    )
+    assert ann_res.returncode != 0
+    assert "--max_psms_per_peptidoform 0" in (ann_res.stdout + ann_res.stderr)
+
+    # Verify empty string via -c config (Nextflow 26.04.6 CLI quirk).
+    empty_ann_cfg = tmp_path / "empty_ann.config"
+    empty_ann_cfg.write_text(
+        "params.annotation_column = ''\n", encoding="utf-8"
+    )
+    ann_cfg_res = _run_nextflow(
+        tmp_path,
+        "-c",
+        str(empty_ann_cfg),
+        "--task_id",
+        "badanncfg",
+    )
+    assert ann_cfg_res.returncode != 0
+    assert "--max_psms_per_peptidoform 0" in (
+        ann_cfg_res.stdout + ann_cfg_res.stderr
+    )
 
     mirror = tmp_path / "mirror"
     run_rel = "MSV000080001/peak/only_ms1.mzML"
