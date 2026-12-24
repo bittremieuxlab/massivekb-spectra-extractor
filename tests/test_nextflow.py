@@ -38,6 +38,13 @@ def _run_nextflow(cwd: Path, *args: str) -> subprocess.CompletedProcess[str]:
             str(REPO_ROOT),
             "-ansi-log",
             "false",
+            # Cap process_medium (16 GB default) for CI runners (~15.6 GB).
+            "--max_cpus",
+            "2",
+            "--max_memory",
+            "2.GB",
+            "--max_time",
+            "1.h",
             *args,
         ],
         cwd=cwd,
@@ -406,6 +413,24 @@ def test_nextflow_help_skips_completion_summary(tmp_path: Path) -> None:
     assert res_help.returncode == 0, res_help.stdout + res_help.stderr
     assert "MassIVE-KB Spectra Extractor" in res_help.stdout
     assert "Pipeline completed" not in res_help.stdout
+
+
+def test_nextflow_runs_within_ci_runner_memory_limit(tmp_path: Path) -> None:
+    """Verify integration helper fits inside a 15.6 GB CI runner.
+
+    ``process_medium`` defaults to ``16.GB``, which exceeds GitHub
+    Actions ``ubuntu-latest`` usable RAM (~15.6 GB) unless capped via
+    ``--max_memory``.
+    """
+    cwd = tmp_path / "ci_runner_mem"
+    cwd.mkdir()
+    (cwd / "nextflow.config").write_text(
+        "executor {\n    cpus = 4\n    memory = '15.6 GB'\n}\n",
+        encoding="utf-8",
+    )
+    res = _run_nextflow(cwd, "--task_id", "cimem", "-stub-run")
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert (cwd / "results_cimem" / "massivekb_cimem.mzpeak").is_file()
 
 
 def _read_mzpeak_ms2_psms(

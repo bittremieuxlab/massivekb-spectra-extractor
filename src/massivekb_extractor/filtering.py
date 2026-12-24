@@ -843,15 +843,15 @@ def solve_diverse_quotas(
     )
 
     # Zero-copy memoryviews avoid NumPy scalar boxing in inner loops.
-    indptr_mv = memoryview(indptr_c)
-    edge_runs_mv = memoryview(edge_runs_c)
-    edge_ds_mv = memoryview(edge_ds_c)
-    edge_counts_mv = memoryview(edge_counts_c)
-    edge_ties_mv = memoryview(edge_ties)
-    c_r_mv = memoryview(c_r)
-    c_d_mv = memoryview(c_d)
-    gain_r_mv = memoryview(gain_r)
-    gain_d_mv = memoryview(gain_d)
+    indptr_mv = indptr_c.data
+    edge_runs_mv = edge_runs_c.data
+    edge_ds_mv = edge_ds_c.data
+    edge_counts_mv = edge_counts_c.data
+    edge_ties_mv = edge_ties.data
+    c_r_mv = c_r.data
+    c_d_mv = c_d.data
+    gain_r_mv = gain_r.data
+    gain_d_mv = gain_d.data
     active_list: list[int] = ordered_active.tolist()
 
     passes_completed = 1

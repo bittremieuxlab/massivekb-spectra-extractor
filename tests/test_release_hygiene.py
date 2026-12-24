@@ -69,3 +69,36 @@ def test_base_config_enables_default_retry_strategy() -> None:
     base_cfg = (REPO_ROOT / "conf" / "base.config").read_text(encoding="utf-8")
     assert "errorStrategy" in base_cfg
     assert "maxRetries" in base_cfg
+
+
+def test_dockerfile_copy_from_has_no_arg_expansion_and_valid_stages() -> None:
+    dockerfile = (REPO_ROOT / "Dockerfile").read_text(encoding="utf-8")
+    defined_stages: set[str] = set()
+    copy_from_refs: list[str] = []
+
+    for raw_line in dockerfile.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        from_match = re.match(
+            r"(?i)^FROM\s+\S+(?:\s+AS\s+([A-Za-z0-9_.-]+))?\s*$",
+            line,
+        )
+        if from_match and from_match.group(1):
+            defined_stages.add(from_match.group(1).lower())
+            continue
+        copy_match = re.match(r"(?i)^COPY\b.*--from=(\S+)", line)
+        if copy_match:
+            ref = copy_match.group(1)
+            assert "$" not in ref, (
+                f"Docker COPY --from does not expand build ARGs: {line!r}"
+            )
+            copy_from_refs.append(ref)
+
+    assert copy_from_refs, "Expected multi-stage COPY --from in Dockerfile"
+    for ref in copy_from_refs:
+        if "/" not in ref and ":" not in ref and "@" not in ref:
+            assert ref.lower() in defined_stages, (
+                f"COPY --from={ref!r} references undefined stage "
+                f"(defined: {sorted(defined_stages)})"
+            )

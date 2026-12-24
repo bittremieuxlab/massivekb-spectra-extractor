@@ -856,12 +856,12 @@ def test_k1_staircase_tie_break_matches_all_code_paths() -> None:
             ties,
             gain_r,
             gain_d,
-            memoryview(edge_runs),
-            memoryview(edge_ds),
-            memoryview(edge_counts),
-            memoryview(ties),
-            memoryview(gain_r),
-            memoryview(gain_d),
+            edge_runs.data,
+            edge_ds.data,
+            edge_counts.data,
+            ties.data,
+            gain_r.data,
+            gain_d.data,
         )
 
         # Pad to deg=129 with zero-count edges to exercise NumPy branch.
@@ -881,12 +881,12 @@ def test_k1_staircase_tie_break_matches_all_code_paths() -> None:
             v_ties,
             v_gain_r,
             gain_d,
-            memoryview(v_runs),
-            memoryview(v_ds),
-            memoryview(v_counts),
-            memoryview(v_ties),
-            memoryview(v_gain_r),
-            memoryview(gain_d),
+            v_runs.data,
+            v_ds.data,
+            v_counts.data,
+            v_ties.data,
+            v_gain_r.data,
+            gain_d.data,
         )
 
         c_r = np.zeros(deg, dtype=np.int64)
