@@ -2,8 +2,8 @@
  * Primary DSL2 workflow: download (or read local) MassIVE-KB PSM metadata,
  * partition into dataset-scoped run batches, stream-extract MS2 + optional
  * flanking MS1 spectra, merge into a single multi-source mzPeak (or MGF)
- * archive or split into sequence-disjoint train/val/test mzPeak archives,
- * and summarize outcomes.
+ * archive or split into sequence-disjoint train/val/test mzPeak (or MGF)
+ * files, and summarize outcomes.
  */
 
 include { DOWNLOAD_METADATA } from '../modules/local/download_metadata/main'
@@ -352,9 +352,6 @@ workflow MASSIVEKB_EXTRACT {
     def active_split_names = ['train', 'val', 'test']
     def split_link_substrings_flag = true
     if (split_enabled) {
-        if (params.output_format != 'mzpeak') {
-            error "Dataset splitting requires --output_format 'mzpeak' (got '${params.output_format}')."
-        }
         if (params.annotation_column == null || params.annotation_column instanceof Boolean || params.annotation_column.toString().trim() == '') {
             error "Dataset splitting requires a non-empty --annotation_column."
         }
@@ -529,7 +526,7 @@ workflow MASSIVEKB_EXTRACT {
         ? "max ${params.max_psms_per_peptidoform} PSMs/peptidoform ion (seed=${effective_filter_seed}, passes=${params.filter_passes}, ProForma 2.0)"
         : 'disabled (all PSMs retained, ProForma 2.0 conversion enabled)'
     def output_desc = split_enabled
-        ? "${effective_outdir}/${effective_prefix}_{${active_split_names.join(',')}}.mzpeak (split mzpeak)"
+        ? "${effective_outdir}/${effective_prefix}_{${active_split_names.join(',')}}.${params.output_format} (split ${params.output_format})"
         : "${effective_outdir}/${effective_prefix}.${params.output_format} (${params.output_format})"
     def banner_lines = [
         "=========================================================================",
@@ -686,6 +683,7 @@ workflow MASSIVEKB_EXTRACT {
 
     split_res = SPLIT_SPECTRA(
         split_input_ch,
+        params.output_format,
         effective_task_id,
         effective_prefix,
         flank_str,

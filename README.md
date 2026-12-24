@@ -88,13 +88,13 @@ nextflow run . \
     --split_dataset \
     --split_ratios 80,10,10
 
-# Two-way split with absolute validation target (omits _test.mzpeak)
+# Two-way split with absolute validation target (omits the _test split file)
 nextflow run . \
     --task_id YOUR_MASSIVE_TASK_ID \
     --val_size 50000 \
     --test_size 0
 
-# Standalone splitting of one or more existing .mzpeak archives
+# Standalone splitting of one or more existing .mzpeak archives (or .mgf via --output-format mgf)
 uv run massivekb-split-spectra \
     --output-dir split_out \
     --output-prefix massivekb_YOUR_MASSIVE_TASK_ID \
@@ -145,10 +145,10 @@ nextflow run . \
 | `--intermediate_compression_level` | `1` | Fast Parquet Zstd level for ephemeral per-batch archives |
 | `--compression_level` | `3` | Parquet Zstd level for the final merged `.mzpeak` archive |
 | `--publish_dir_mode` | `copy` | Nextflow `publishDir` mode (`copy`, `link`, `move`, `symlink`, `rellink`) |
-| `--split_dataset` | `false` | Enable sequence-disjoint train/val/test splitting (`.mzpeak` only; emits `split_report.txt` and `split_stats.json`) |
+| `--split_dataset` | `false` | Enable sequence-disjoint train/val/test splitting (`.mzpeak` or `.mgf`; emits `split_report.txt` and `split_stats.json`) |
 | `--split_ratios` | `null` | Relative `train,val,test` ratios (e.g. `'80,10,10'`, `'80/10/10'`, `'0.8,0.1,0.1'`; defaults to `80,10,10` when `--split_dataset` is set) |
-| `--val_size` | `null` | Absolute validation PSM target (pair with `--test_size`; `0` omits `_val.mzpeak`) |
-| `--test_size` | `null` | Absolute test PSM target (pair with `--val_size`; `0` omits `_test.mzpeak`) |
+| `--val_size` | `null` | Absolute validation PSM target (pair with `--test_size`; `0` omits the `_val` split file) |
+| `--test_size` | `null` | Absolute test PSM target (pair with `--val_size`; `0` omits the `_test` split file) |
 | `--split_max_edit_distance` | `0.2` | Maximum normalized Levenshtein edit distance to link peptides (`0` disables edit edges) |
 | `--split_link_substrings` | `true` | Link exact nested missed-cleavage substrings across peptides |
 | `--split_min_substring_length` | `6` | Minimum shorter-peptide length for nested substring edges |
@@ -222,7 +222,7 @@ flowchart TD
     GRP -.->|"manifest.tsv"| SUM
 
     MERGE --> OUT["Combined .mzpeak / .mgf"]
-    SPLIT --> SOUT["<prefix>_{train,val,test}.mzpeak, split_report.txt, split_stats.json"]
+    SPLIT --> SOUT["<prefix>_{train,val,test}.{mzpeak,mgf}, split_report.txt, split_stats.json"]
     SUM --> REP["processing_summary.txt & failed_processes.csv"]
 ```
 
@@ -232,7 +232,7 @@ flowchart TD
 4. **`GROUP_TSV`**: Ensures peptide annotations are in ProForma 2.0, deduplicates LC-MS runs, optionally filters to `--retry_failed`, and partitions runs into dataset-scoped batches (`--runs_per_task`) along with a `manifest.tsv`.
 5. **`EXTRACT_RUN`** *(parallel)*: Processes up to `--max_download_forks` batches concurrently—checking `--local_mirror_dir` and `--download_cache_dir` before FTP—and extracts target MS2 spectra plus optional flanking MS1 scans. Per-run errors are isolated so one bad file does not abort the rest of its batch.
 6. **`MERGE_SPECTRA`** *(default)*: Combines all extracted batches into a single `<output_prefix>.mzpeak` (or `.mgf`) archive.
-7. **`SPLIT_SPECTRA`** *(optional, when `--split_dataset`, `--split_ratios`, `--val_size`, or `--test_size` is set)*: Replaces `MERGE_SPECTRA` and partitions extracted `.mzpeak` batches directly into sequence-disjoint, similarity-aware `<output_prefix>_{train,val,test}.mzpeak` archives (omitting `0`-target splits).
+7. **`SPLIT_SPECTRA`** *(optional, when `--split_dataset`, `--split_ratios`, `--val_size`, or `--test_size` is set)*: Replaces `MERGE_SPECTRA` and partitions extracted `.mzpeak` or `.mgf` batches directly into sequence-disjoint, similarity-aware `<output_prefix>_{train,val,test}.{mzpeak,mgf}` files (omitting `0`-target splits).
 8. **`SUMMARIZE_RUNS`**: Writes `processing_summary.txt` (including metadata-combination and source-coverage sections when applicable) and `failed_processes.csv` (which can be passed to `--retry_failed` to reprocess only failed runs).
 
 ## Output Format (mzPeak)

@@ -109,6 +109,39 @@ def test_nextflow_stub_run_outdir_and_branches(tmp_path: Path) -> None:
         "split_stats.json",
     ]
 
+    # MGF split stub run emits .mgf split files.
+    mgf_stub_cwd = tmp_path / "split_mgf_stub_run"
+    mgf_stub_cwd.mkdir()
+    mgf_stub_out = mgf_stub_cwd / "results"
+    res_mgf_stub = _run_nextflow(
+        mgf_stub_cwd,
+        "--task_id",
+        "stubmgfsplit",
+        "--outdir",
+        str(mgf_stub_out),
+        "--output_format",
+        "mgf",
+        "--split_dataset",
+        "--val_size",
+        "2",
+        "--test_size",
+        "0",
+        "-stub-run",
+    )
+    assert res_mgf_stub.returncode == 0, (
+        res_mgf_stub.stdout + res_mgf_stub.stderr
+    )
+    assert sorted(p.name for p in mgf_stub_out.glob("*")) == [
+        "failed_processes.csv",
+        "massivekb_stubmgfsplit_train.mgf",
+        "massivekb_stubmgfsplit_val.mgf",
+        "processing_summary.txt",
+        "source_coverage_report.txt",
+        "source_coverage_stats.json",
+        "split_report.txt",
+        "split_stats.json",
+    ]
+
 
 def test_nextflow_multi_task_id_stub_defaults(tmp_path: Path) -> None:
     # Two short task IDs default to results_<id1>_<id2> and combine stats.
@@ -883,10 +916,10 @@ def test_nextflow_multi_metadata_tsv_combine_and_joint_filtering(
                 "--task_id",
                 "badsplit",
                 "--split_dataset",
-                "--output_format",
-                "mgf",
+                "--val_size",
+                "2",
             ],
-            "mzpeak",
+            "--test_size",
         ),
         (
             [
@@ -910,3 +943,97 @@ def test_nextflow_upfront_validation_errors(
     assert res.returncode != 0
     combined = res.stdout + res.stderr
     assert expected_msg in combined, combined
+
+
+def test_nextflow_split_mgf_end_to_end(tmp_path: Path) -> None:
+    mirror = tmp_path / "mirror"
+    run_rel = "MSV000080011/peak/mgf_split_run.mzML"
+    mzml_path = mirror / run_rel
+    mzml_path.parent.mkdir(parents=True)
+
+    peptides = [
+        "AAVVWWHHKR",
+        "CCDDFFGGMR",
+        "EEGGHHKKPR",
+        "FFMMNNGGAR",
+        "GGPPQQRRST",
+        "HHSSVVWWAK",
+    ]
+    spectra = [
+        SyntheticSpectrum("scan=1", 1, 10.0, mzs=(400.0,), intensities=(1e4,)),
+        *[
+            SyntheticSpectrum(
+                f"scan={i + 2}",
+                2,
+                11.0 + i,
+                precursor_ref="scan=1",
+                precursor_mz=450.0 + i,
+                precursor_charge=2,
+                dissociation="HCD",
+                mzs=(150.1 + i,),
+                intensities=(50.0 + i,),
+            )
+            for i in range(len(peptides))
+        ],
+    ]
+    write_mzml(mzml_path, spectra, indexed=True)
+
+    tsv_path = tmp_path / "mgf_split.tsv"
+    with tsv_path.open("w", encoding="utf-8", newline="") as handle:
+        writer = csv.writer(handle, delimiter="\t")
+        writer.writerow(["filename", "scan", "annotation", "charge"])
+        for i, pep in enumerate(peptides):
+            writer.writerow([run_rel, str(i + 2), pep, "2"])
+
+    outdir = tmp_path / "results_mgf_split"
+    res = _run_nextflow(
+        tmp_path,
+        "--task_id",
+        "mgfsplit",
+        "--metadata_tsv",
+        str(tsv_path),
+        "--local_mirror_dir",
+        str(mirror),
+        "--output_format",
+        "mgf",
+        "--ms1_flanking_scans",
+        "1",
+        "--split_dataset",
+        "--val_size",
+        "2",
+        "--test_size",
+        "0",
+        "--outdir",
+        str(outdir),
+    )
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert "massivekb_mgfsplit_{train,val}.mgf (split mgf)" in res.stdout
+    assert "massivekb_mgfsplit_train.mgf" in res.stdout
+    assert "massivekb_mgfsplit_val.mgf" in res.stdout
+    assert sorted(p.name for p in outdir.glob("*")) == [
+        "failed_processes.csv",
+        "massivekb_mgfsplit_train.mgf",
+        "massivekb_mgfsplit_val.mgf",
+        "processing_summary.txt",
+        "source_coverage_report.txt",
+        "source_coverage_stats.json",
+        "split_report.txt",
+        "split_stats.json",
+    ]
+
+    split_stats = json.loads(
+        (outdir / "split_stats.json").read_text(encoding="utf-8")
+    )
+    assert split_stats["leakage"]["canonical_peptide_overlap"] == 0
+    assert split_stats["splits"]["train"]["actual_psms"] == 4
+    assert split_stats["splits"]["val"]["actual_psms"] == 2
+    assert split_stats["splits"]["test"]["actual_psms"] == 0
+
+    seqs: dict[str, set[str]] = {}
+    for sname in ("train", "val"):
+        with mgf.MGF(str(outdir / f"massivekb_mgfsplit_{sname}.mgf")) as rdr:
+            specs = list(rdr)
+        assert len(specs) == split_stats["splits"][sname]["actual_psms"]
+        seqs[sname] = {s["params"]["seq"] for s in specs}
+    assert not (seqs["train"] & seqs["val"])
+    assert seqs["train"] | seqs["val"] == set(peptides)

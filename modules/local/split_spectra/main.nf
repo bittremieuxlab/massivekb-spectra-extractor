@@ -4,6 +4,7 @@ process SPLIT_SPECTRA {
 
     input:
     path spectrum_files, stageAs: 'inputs/*'
+    val output_format
     val task_id
     val output_prefix
     val ms1_flanking_scans
@@ -19,12 +20,13 @@ process SPLIT_SPECTRA {
     val split_seed
 
     output:
-    path "${output_prefix}_*.mzpeak", emit: splits
-    path "split_report.txt",          emit: report
-    path "split_stats.json",          emit: stats
+    path "${output_prefix}_*.${output_format}", emit: splits
+    path "split_report.txt",                    emit: report
+    path "split_stats.json",                    emit: stats
 
     script:
     def q_prefix = output_prefix.toString().replace("'", "'\"'\"'")
+    def q_fmt = output_format.toString().replace("'", "'\"'\"'")
     def q_tid = task_id.toString().replace("'", "'\"'\"'")
     def has_ratios = split_ratios != null && split_ratios.toString() != ''
     def has_val = val_size != null && val_size.toString() != ''
@@ -62,6 +64,7 @@ process SPLIT_SPECTRA {
         --input-dir inputs \
         --output-dir . \
         --output-prefix '${q_prefix}' \
+        --output-format '${q_fmt}' \
         --max-edit-distance ${max_edit_distance} \
         ${sub_arg} \
         --min-substring-length ${min_substring_length} \
@@ -78,6 +81,7 @@ process SPLIT_SPECTRA {
 
     stub:
     def q_prefix = output_prefix.toString().replace("'", "'\"'\"'")
+    def q_fmt = output_format.toString().replace("'", "'\"'\"'")
     def has_ratios = split_ratios != null && split_ratios.toString() != ''
     def has_val = val_size != null && val_size.toString() != ''
     def has_test = test_size != null && test_size.toString() != ''
@@ -97,7 +101,7 @@ process SPLIT_SPECTRA {
             active_splits << 'test'
         }
     }
-    def touch_cmds = active_splits.collect { s -> "touch '${q_prefix}_${s}.mzpeak'" }.join('\n    ')
+    def touch_cmds = active_splits.collect { s -> "touch '${q_prefix}_${s}.${q_fmt}'" }.join('\n    ')
     """
     ${touch_cmds}
     printf 'PSM Dataset Split Report\\n========================\\nTrain PSMs: 0 (0.00%%, target=0, delta=+0)\\nValidation PSMs: 0 (0.00%%, target=0, delta=+0)\\nTest PSMs: 0 (0.00%%, target=0, delta=+0)\\nCanonical peptide overlap: 0\\nCross-split edit edges: 0 / 0 (0.00%%)\\n' > split_report.txt

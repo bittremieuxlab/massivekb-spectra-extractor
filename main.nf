@@ -162,13 +162,14 @@ def logCompletionSummary() {
                     split_stats[line.substring(0, sep).trim()] = line.substring(sep + 1).trim()
                 }
             }
+            def out_ext = params.output_format ? params.output_format.toString() : 'mzpeak'
             ['train', 'val', 'test'].each { sname ->
                 if (skipped_splits.contains(sname)) {
                     return
                 }
-                def spath = outdir_path.resolve("${effective_prefix}_${sname}.mzpeak")
+                def spath = outdir_path.resolve("${effective_prefix}_${sname}.${out_ext}")
                 if (spath.isFile()) {
-                    split_files << "${outdir_str}/${effective_prefix}_${sname}.mzpeak"
+                    split_files << "${outdir_str}/${effective_prefix}_${sname}.${out_ext}"
                 }
             }
         }

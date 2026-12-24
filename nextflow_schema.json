@@ -236,7 +236,7 @@
     "dataset_splitting_options": {
       "title": "Dataset splitting options",
       "type": "object",
-      "description": "Optionally partition extracted mzPeak PSMs into sequence-disjoint, similarity-aware train/val/test archives.",
+      "description": "Optionally partition extracted mzPeak or MGF PSMs into sequence-disjoint, similarity-aware train/val/test files.",
       "properties": {
         "split_dataset": {
           "type": "boolean",

@@ -60,6 +60,7 @@ from massivekb_extractor.splitting import (
     canonicalize_peptide_sequence,
     format_split_report,
     parse_split_ratios,
+    split_mgf_files,
     split_mzpeak_files,
 )
 from massivekb_extractor.summary import (
@@ -108,6 +109,7 @@ __all__ = [
     "parse_ms1_rt_window",
     "parse_split_ratios",
     "parse_task_ids",
+    "split_mgf_files",
     "split_mzpeak_files",
     "to_proforma",
     "write_mgf_file",

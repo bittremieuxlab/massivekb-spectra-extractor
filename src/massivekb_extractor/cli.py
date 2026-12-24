@@ -52,6 +52,7 @@ from massivekb_extractor.proteosafe import (
 from massivekb_extractor.splitting import (
     SPLIT_NAMES,
     SplitConfig,
+    split_mgf_files,
     split_mzpeak_files,
 )
 from massivekb_extractor.summary import generate_summary_and_failures
@@ -1091,7 +1092,8 @@ def merge_spectra_main(argv: list[str] | None = None) -> int:
 def _build_split_spectra_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
-            "Split mzPeak archives into sequence-disjoint train/val/test sets."
+            "Split mzPeak archives or MGF files into sequence-disjoint "
+            "train/val/test sets."
         )
     )
     _add_version_argument(parser)
@@ -1099,7 +1101,7 @@ def _build_split_spectra_parser() -> argparse.ArgumentParser:
         "inputs",
         nargs="*",
         type=Path,
-        help="Input per-run or batch .mzpeak files",
+        help="Input per-run or batch .mzpeak or .mgf files",
     )
     parser.add_argument(
         "--input-dir",
@@ -1110,19 +1112,25 @@ def _build_split_spectra_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--glob",
         default=None,
-        help="Glob pattern used with --input-dir (default: *.mzpeak)",
+        help="Glob pattern used with --input-dir (default: *.mzpeak/*.mgf)",
+    )
+    parser.add_argument(
+        "--output-format",
+        choices=("mzpeak", "mgf"),
+        default="mzpeak",
+        help="Format of input/output files (default: mzpeak)",
     )
     parser.add_argument(
         "--output-dir",
         type=Path,
         default=Path("."),
-        help="Directory for split .mzpeak archives and reports (default: .)",
+        help="Directory for split files and reports (default: .)",
     )
     parser.add_argument(
         "--output-prefix",
         default=None,
         help=(
-            "Output filename prefix (<prefix>_{train,val,test}.mzpeak); "
+            "Output filename prefix (<prefix>_{train,val,test}.<ext>); "
             "defaults to input stem for a single positional file"
         ),
     )
@@ -1230,7 +1238,7 @@ def _build_split_spectra_parser() -> argparse.ArgumentParser:
 
 
 def split_spectra_main(argv: list[str] | None = None) -> int:
-    """Split mzPeak archives into disjoint train/val/test sets."""
+    """Split mzPeak or MGF files into disjoint train/val/test sets."""
     _configure_logging()
     _configure_arrow_threads()
     args = _build_split_spectra_parser().parse_args(argv)
@@ -1265,16 +1273,17 @@ def split_spectra_main(argv: list[str] | None = None) -> int:
         seed=args.seed,
     )
 
+    ext = args.output_format
     exclude_paths = [
-        args.output_dir / f"{output_prefix}_{split_name}.mzpeak"
+        args.output_dir / f"{output_prefix}_{split_name}.{ext}"
         for split_name in SPLIT_NAMES
     ]
-    pattern = args.glob or "*.mzpeak"
+    pattern = args.glob or f"*.{ext}"
     input_paths = _collect_inputs(
         args.inputs, args.input_dir, pattern, exclude_paths
     )
     if not input_paths:
-        raise ValueError("No input .mzpeak files matched the provided inputs")
+        raise ValueError(f"No input .{ext} files matched the provided inputs")
 
     report_path = (
         args.report_output
@@ -1288,24 +1297,36 @@ def split_spectra_main(argv: list[str] | None = None) -> int:
     )
 
     t0 = time.monotonic()
-    report = split_mzpeak_files(
-        input_paths,
-        args.output_dir,
-        output_prefix,
-        config=config,
-        task_id=str(args.task_id),
-        ms1_flanking_scans=args.ms1_flanking_scans,
-        ms1_rt_window_sec=args.ms1_rt_window,
-        compression_level=args.compression_level,
-        report_path=report_path,
-        stats_path=stats_path,
-    )
+    if args.output_format == "mzpeak":
+        report = split_mzpeak_files(
+            input_paths,
+            args.output_dir,
+            output_prefix,
+            config=config,
+            task_id=str(args.task_id),
+            ms1_flanking_scans=args.ms1_flanking_scans,
+            ms1_rt_window_sec=args.ms1_rt_window,
+            compression_level=args.compression_level,
+            report_path=report_path,
+            stats_path=stats_path,
+        )
+        fmt_label = "mzPeak archives"
+    else:
+        report = split_mgf_files(
+            input_paths,
+            args.output_dir,
+            output_prefix,
+            config=config,
+            report_path=report_path,
+            stats_path=stats_path,
+        )
+        fmt_label = "MGF files"
     elapsed = time.monotonic() - t0
     train = report.splits["train"]
     val = report.splits["val"]
     test = report.splits["test"]
     print(
-        f"Split {len(input_paths)} mzPeak archives "
+        f"Split {len(input_paths)} {fmt_label} "
         f"({report.total_ms2_psms} PSMs -> "
         f"train={train.actual_psms}, val={val.actual_psms}, "
         f"test={test.actual_psms}) "

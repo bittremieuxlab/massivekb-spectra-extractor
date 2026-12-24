@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
 import numpy as np
 import pytest
+from pyteomics import mgf
 from pyteomics import proforma as pyteo_proforma
 
+from massivekb_extractor import split_mgf_files
 from massivekb_extractor import splitting as splitting_mod
 from massivekb_extractor.splitting import (
     EDGE_EDIT,
@@ -1148,3 +1151,157 @@ def test_chunked_graph_and_cc_match_unchunked(
     assert np.array_equal(g_sub_chk.edge_u, g_sub_ref.edge_u)
     assert np.array_equal(g_sub_chk.edge_v, g_sub_ref.edge_v)
     assert np.array_equal(g_sub_chk.edge_kind, g_sub_ref.edge_kind)
+
+
+def _write_simple_mgf(
+    path: Path,
+    entries: list[tuple[str, str | None, str | None]],
+) -> Path:
+    blocks: list[str] = []
+    for idx, (title, seq, charge) in enumerate(entries):
+        lines = [
+            "BEGIN IONS",
+            f"TITLE={title}",
+            f"PEPMASS={400.0 + idx:.2f}",
+        ]
+        if charge is not None:
+            lines.append(f"CHARGE={charge}")
+        if seq is not None:
+            lines.append(f"SEQ={seq}")
+        lines.append(f"{100.0 + idx:.4f} 50.0")
+        lines.append("END IONS")
+        blocks.append("\n".join(lines))
+    path.write_text("\n\n".join(blocks) + ("\n" if blocks else ""))
+    return path
+
+
+def test_split_mgf_files_disjoint_peptides_and_report(
+    tmp_path: Path,
+) -> None:
+    # Include PTM/charge/I-L/N-D variants, substring, and unannotated.
+    mgf_empty = _write_simple_mgf(tmp_path / "00_empty.mgf", [])
+    mgf_a = _write_simple_mgf(
+        tmp_path / "01_a.mgf",
+        [
+            ("t1", "PEPTIDEK", "2+"),
+            ("t2", "PEPTLDEK", "3+"),
+            ("t3", "PEPTM[Oxidation]NEK", "2+"),
+            ("t4", "PEPTMDEK", "2+"),
+            ("t5", "ACDEFGHK", "2+"),
+            ("t6", "ACDEFGHKLMN", "3+"),
+        ],
+    )
+    mgf_b = _write_simple_mgf(
+        tmp_path / "02_b.mgf",
+        [
+            ("t7", "VWYRSGHK", "2+"),
+            ("t8", "FGHKMNPQ", "2+"),
+            ("t9", "RSTUVWXY", "3+"),
+            ("t10", "WWWWWWWW", "2+"),
+            ("t11", "YYYYYYYY", "2+"),
+            ("t12", None, None),
+        ],
+    )
+
+    out_dir = tmp_path / "out"
+    report_path = out_dir / "split_report.txt"
+    stats_path = out_dir / "split_stats.json"
+    report = split_mgf_files(
+        [mgf_b, mgf_empty, mgf_a],
+        out_dir,
+        "demo",
+        config=SplitConfig.from_args(val_size=2, test_size=2, seed=7),
+        report_path=report_path,
+        stats_path=stats_path,
+    )
+
+    assert report.input_ms1_spectra == 0
+    assert report.total_ms2_psms == 12
+    assert report.annotated_ms2_psms == 11
+    assert report.unannotated_ms2_psms == 1
+    assert report.canonical_peptide_overlap == 0
+    assert report_path.is_file()
+    assert stats_path.is_file()
+    stats_json = json.loads(stats_path.read_text(encoding="utf-8"))
+    assert stats_json["input"]["total_ms2_psms"] == 12
+
+    seen_by_split: dict[str, set[str]] = {}
+    total_written = 0
+    for sname in ("train", "val", "test"):
+        metrics = report.splits[sname]
+        assert metrics.ms1_spectra_written == 0
+        assert metrics.source_files_count == 0
+        assert metrics.output_file == str(out_dir / f"demo_{sname}.mgf")
+        with mgf.MGF(str(out_dir / f"demo_{sname}.mgf")) as reader:
+            specs = list(reader)
+        assert len(specs) == metrics.actual_psms
+        total_written += len(specs)
+        seen_by_split[sname] = {
+            canonicalize_peptide_sequence(s["params"].get("seq"))
+            for s in specs
+            if s["params"].get("seq")
+        }
+
+    assert total_written == 12
+    assert not (seen_by_split["train"] & seen_by_split["val"])
+    assert not (seen_by_split["train"] & seen_by_split["test"])
+    assert not (seen_by_split["val"] & seen_by_split["test"])
+
+    # Charge histogram totals 8 charge-2, 3 charge-3, and 1 unknown.
+    merged_hist: dict[str, int] = {}
+    for sname in ("train", "val", "test"):
+        for k, v in report.splits[sname].charge_histogram.items():
+            merged_hist[k] = merged_hist.get(k, 0) + v
+    assert merged_hist == {"2": 8, "3": 3, "unknown": 1}
+
+
+def test_split_mgf_files_two_way_and_errors(tmp_path: Path) -> None:
+    mgf_in = _write_simple_mgf(
+        tmp_path / "in.mgf",
+        [
+            ("s1", "AAAAAAAA", "2+"),
+            ("s2", "CCCCCCCC", "2+"),
+            ("s3", "DDDDDDDD", "2+"),
+            ("s4", "EEEEEEEE", "2+"),
+            ("s5", "FFFFFFFF", "2+"),
+        ],
+    )
+
+    out_two = tmp_path / "two_way"
+    rep_two = split_mgf_files(
+        [mgf_in],
+        out_two,
+        "two",
+        config=SplitConfig.from_args(val_size=2, test_size=0, seed=1),
+    )
+    assert (out_two / "two_train.mgf").is_file()
+    assert (out_two / "two_val.mgf").is_file()
+    assert not (out_two / "two_test.mgf").exists()
+    assert rep_two.splits["test"].output_file is None
+    assert rep_two.splits["train"].actual_psms == 3
+    assert rep_two.splits["val"].actual_psms == 2
+
+    # Single indivisible peptide with non-zero val yields empty val.
+    indiv = _write_simple_mgf(
+        tmp_path / "indiv.mgf",
+        [("a1", "AAAAAAAA", "2+"), ("a2", "AAAAAAAA", "2+")],
+    )
+    out_empty_split = tmp_path / "empty_split"
+    rep_warn = split_mgf_files(
+        [indiv],
+        out_empty_split,
+        "onepep",
+        config=SplitConfig.from_args(val_size=1, test_size=0, seed=1),
+    )
+    assert (out_empty_split / "onepep_val.mgf").is_file()
+    assert (out_empty_split / "onepep_val.mgf").stat().st_size == 0
+    assert any("empty .mgf file" in w for w in rep_warn.warnings)
+
+    # Error cases: empty inputs, blank prefix, zero annotated spectra.
+    with pytest.raises(ValueError, match="input_paths"):
+        split_mgf_files([], tmp_path / "e1", "p")
+    with pytest.raises(ValueError, match="output_prefix"):
+        split_mgf_files([mgf_in], tmp_path / "e2", "   ")
+    unann = _write_simple_mgf(tmp_path / "unann.mgf", [("u1", None, "2+")])
+    with pytest.raises(ValueError, match="zero annotated"):
+        split_mgf_files([unann], tmp_path / "e3", "p")

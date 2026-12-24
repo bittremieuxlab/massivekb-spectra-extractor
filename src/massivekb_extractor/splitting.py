@@ -3175,6 +3175,258 @@ def _atomic_write_text(path: str | Path, content: str) -> None:
         raise
 
 
+def _validate_split_io_args(
+    input_paths: Sequence[str | Path],
+    output_prefix: str,
+) -> tuple[list[Path], str]:
+    """Validate output prefix and deterministically sort input paths."""
+    prefix = output_prefix.strip()
+    if not prefix:
+        raise ValueError("output_prefix must not be empty")
+    sorted_paths = sorted(
+        (Path(p) for p in input_paths), key=lambda p: (p.name, str(p))
+    )
+    if not sorted_paths:
+        raise ValueError("input_paths must not be empty")
+    return sorted_paths, prefix
+
+
+class _Ms2ScanIndex:
+    """Incremental Pass-1 canonical peptide and raw annotation index."""
+
+    def __init__(self) -> None:
+        self.canon_cache: dict[str, str] = {}
+        self.canon_to_tmp_id: dict[str, int] = {}
+        self.canon_peps: list[str] = []
+        self.canon_counts: list[int] = []
+        self.raw_to_id: dict[str, int] = {}
+        self.total_ms2_psms = 0
+        self.annotated_ms2_psms = 0
+        self.unannotated_ms2_psms = 0
+
+    def index_file(
+        self,
+        annotations: Sequence[str | None],
+        charges: Sequence[int | None],
+        positions: Sequence[int] | None = None,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Encode one file's MS2 annotations and charges into arrays."""
+        n_ms2 = len(annotations) if positions is None else len(positions)
+        self.total_ms2_psms += n_ms2
+
+        ms2_raw_ids = np.full(n_ms2, -1, dtype=np.int32)
+        ms2_canon_ids = np.full(n_ms2, -1, dtype=np.int32)
+        ms2_charges = np.full(n_ms2, _CHARGE_NONE, dtype=np.int32)
+
+        row_iter = range(n_ms2) if positions is None else positions
+        for idx_i, row_pos in enumerate(row_iter):
+            chg = charges[row_pos]
+            if chg is not None:
+                ms2_charges[idx_i] = int(chg)
+            ann = annotations[row_pos]
+            raw = ann.strip() if ann is not None else ""
+            if not raw:
+                self.unannotated_ms2_psms += 1
+                continue
+            raw_id = self.raw_to_id.get(raw)
+            if raw_id is None:
+                raw_id = len(self.raw_to_id)
+                self.raw_to_id[raw] = raw_id
+            ms2_raw_ids[idx_i] = raw_id
+            canon = self.canon_cache.get(raw)
+            if canon is None:
+                canon = canonicalize_peptide_sequence(raw)
+                self.canon_cache[raw] = canon
+            tmp_id = self.canon_to_tmp_id.get(canon)
+            if tmp_id is None:
+                tmp_id = len(self.canon_peps)
+                self.canon_to_tmp_id[canon] = tmp_id
+                self.canon_peps.append(canon)
+                self.canon_counts.append(1)
+            else:
+                self.canon_counts[tmp_id] += 1
+            ms2_canon_ids[idx_i] = tmp_id
+            self.annotated_ms2_psms += 1
+
+        return ms2_raw_ids, ms2_canon_ids, ms2_charges
+
+
+@dataclass(frozen=True)
+class _PlannedFileSplits:
+    """Format-agnostic cluster plan and per-file MS2 split arrays."""
+
+    targets: SplitTargets
+    graph: SimilarityGraph
+    assignment: SplitAssignment
+    canonical_lengths: np.ndarray
+    psm_weights: np.ndarray
+    num_unique_raw: int
+    ms2_splits_by_file: list[np.ndarray]
+    raw_by_split: dict[str, int]
+    charge_by_split: dict[str, dict[int | str, int]]
+
+
+def _plan_file_splits(
+    scan_index: _Ms2ScanIndex,
+    file_ms2_arrays: Sequence[tuple[np.ndarray, np.ndarray, np.ndarray]],
+    cfg: SplitConfig,
+) -> _PlannedFileSplits:
+    """Cluster indexed peptides and assign per-file MS2 splits."""
+    num_unique_raw = len(scan_index.raw_to_id)
+    scan_index.raw_to_id.clear()
+    scan_index.canon_cache.clear()
+    scan_index.canon_to_tmp_id.clear()
+
+    if scan_index.total_ms2_psms == 0 or scan_index.annotated_ms2_psms == 0:
+        raise ValueError(
+            "Input file(s) contain zero annotated MS2 spectra; "
+            "cannot split dataset"
+        )
+
+    canon_peps = scan_index.canon_peps
+    canon_counts = scan_index.canon_counts
+    sort_order = sorted(range(len(canon_peps)), key=canon_peps.__getitem__)
+    sorted_peps = [canon_peps[i] for i in sort_order]
+    psm_weights = np.asarray(
+        [canon_counts[i] for i in sort_order], dtype=np.int64
+    )
+    canonical_lengths = np.asarray(
+        [len(seq) for seq in sorted_peps], dtype=np.int32
+    )
+    tmp_to_sorted = np.empty(len(sort_order), dtype=np.int32)
+    for sorted_idx, tmp_idx in enumerate(sort_order):
+        tmp_to_sorted[tmp_idx] = sorted_idx
+    canon_peps.clear()
+    canon_counts.clear()
+    del sort_order
+
+    targets = resolve_split_targets(cfg, scan_index.total_ms2_psms)
+    graph = build_similarity_graph(
+        sorted_peps,
+        max_edit_distance=cfg.max_edit_distance,
+        link_substrings=cfg.link_substrings,
+        min_substring_length=cfg.min_substring_length,
+    )
+    del sorted_peps
+    cluster_res = cluster_peptides(
+        graph,
+        psm_weights,
+        targets,
+        max_cluster_fraction=cfg.max_cluster_fraction,
+        seed=cfg.seed,
+    )
+    assignment = assign_clusters_to_splits(
+        cluster_res,
+        psm_weights,
+        targets,
+        num_unannotated=scan_index.unannotated_ms2_psms,
+        seed=cfg.seed,
+    )
+
+    pep_split_by_tmp = assignment.peptide_splits[tmp_to_sorted]
+    del tmp_to_sorted
+    raw_split_mask = np.zeros(num_unique_raw, dtype=np.uint8)
+    charge_hists: list[dict[int | str, int]] = [{}, {}, {}]
+    ms2_splits_by_file: list[np.ndarray] = []
+    unann_cursor = 0
+
+    for ms2_raw_ids, ms2_canon_ids, ms2_charges in file_ms2_arrays:
+        n_ms2 = len(ms2_canon_ids)
+        ms2_splits = np.empty(n_ms2, dtype=np.int8)
+        ann_mask = ms2_canon_ids >= 0
+        if np.any(ann_mask):
+            ann_splits = pep_split_by_tmp[ms2_canon_ids[ann_mask]]
+            ms2_splits[ann_mask] = ann_splits
+            raw_split_mask[ms2_raw_ids[ann_mask]] |= np.uint8(
+                1
+            ) << ann_splits.astype(np.uint8)
+        if not bool(np.all(ann_mask)):
+            unann_mask = ~ann_mask
+            n_unann_f = int(np.count_nonzero(unann_mask))
+            ms2_splits[unann_mask] = assignment.unannotated_splits[
+                unann_cursor : unann_cursor + n_unann_f
+            ]
+            unann_cursor += n_unann_f
+
+        if n_ms2 > 0:
+            for s_idx in range(3):
+                sel = ms2_splits == s_idx
+                if not np.any(sel):
+                    continue
+                chgs = ms2_charges[sel]
+                unk_n = int(np.count_nonzero(chgs == _CHARGE_NONE))
+                if unk_n:
+                    charge_hists[s_idx]["unknown"] = (
+                        charge_hists[s_idx].get("unknown", 0) + unk_n
+                    )
+                known = chgs[chgs != _CHARGE_NONE]
+                if len(known) > 0:
+                    uniq_c, cnt_c = np.unique(known, return_counts=True)
+                    for c_val, cnt in zip(
+                        uniq_c.tolist(), cnt_c.tolist(), strict=True
+                    ):
+                        charge_hists[s_idx][c_val] = (
+                            charge_hists[s_idx].get(c_val, 0) + cnt
+                        )
+        ms2_splits_by_file.append(ms2_splits)
+
+    raw_by_split = {
+        SPLIT_NAMES[sid]: int(
+            np.count_nonzero((raw_split_mask & np.uint8(1 << sid)) != 0)
+        )
+        for sid in range(3)
+    }
+    charge_by_split = {SPLIT_NAMES[sid]: charge_hists[sid] for sid in range(3)}
+    return _PlannedFileSplits(
+        targets=targets,
+        graph=graph,
+        assignment=assignment,
+        canonical_lengths=canonical_lengths,
+        psm_weights=psm_weights,
+        num_unique_raw=num_unique_raw,
+        ms2_splits_by_file=ms2_splits_by_file,
+        raw_by_split=raw_by_split,
+        charge_by_split=charge_by_split,
+    )
+
+
+def _finalize_split_report(
+    *,
+    config: SplitConfig,
+    plan: _PlannedFileSplits,
+    input_ms1_spectra: int,
+    output_files: Mapping[str, str | None],
+    ms1_by_split: Mapping[str, int],
+    sf_by_split: Mapping[str, int],
+    warnings: Sequence[str],
+    report_path: str | Path | None,
+    stats_path: str | Path | None,
+) -> SplitReport:
+    """Build ``SplitReport`` and write optional text/JSON reports."""
+    report = compute_split_report(
+        config=config,
+        graph=plan.graph,
+        assignment=plan.assignment,
+        canonical_lengths=plan.canonical_lengths,
+        psm_weights=plan.psm_weights,
+        unique_raw_annotations=plan.num_unique_raw,
+        input_ms1_spectra=input_ms1_spectra,
+        output_files=output_files,
+        unique_raw_annotations_by_split=plan.raw_by_split,
+        ms1_spectra_by_split=ms1_by_split,
+        source_files_by_split=sf_by_split,
+        charge_histograms_by_split=plan.charge_by_split,
+        warnings=warnings,
+    )
+    if report_path is not None:
+        _atomic_write_text(report_path, format_split_report(report))
+    if stats_path is not None:
+        _atomic_write_text(
+            stats_path, json.dumps(report.to_dict(), indent=2) + "\n"
+        )
+    return report
+
+
 def split_mzpeak_files(
     input_paths: Sequence[str | Path],
     output_dir: str | Path,
@@ -3252,67 +3504,19 @@ def split_mzpeak_files(
     override_ms1_cfg = _validate_ms1_window_args(
         ms1_flanking_scans, ms1_rt_window_sec
     )
-    prefix = output_prefix.strip()
-    if not prefix:
-        raise ValueError("output_prefix must not be empty")
-    sorted_paths = sorted(
-        (Path(p) for p in input_paths), key=lambda p: (p.name, str(p))
-    )
-    if not sorted_paths:
-        raise ValueError("input_paths must not be empty")
+    sorted_paths, prefix = _validate_split_io_args(input_paths, output_prefix)
 
-    canon_cache: dict[str, str] = {}
-    canon_to_tmp_id: dict[str, int] = {}
-    canon_peps: list[str] = []
-    canon_counts: list[int] = []
-    raw_to_id: dict[str, int] = {}
+    scan_index = _Ms2ScanIndex()
     file_states: list[_FileScanSummary] = []
     input_ms1_spectra = 0
-    total_ms2_psms = 0
-    annotated_ms2_psms = 0
-    unannotated_ms2_psms = 0
 
     for path in sorted_paths:
         scan = scan_mzpeak_metadata(path)
         input_ms1_spectra += int(np.count_nonzero(scan.ms_levels == 1))
         ms2_pos = np.flatnonzero(scan.ms_levels >= 2).astype(np.int32)
-        n_ms2 = len(ms2_pos)
-        total_ms2_psms += n_ms2
-
-        ms2_raw_ids = np.full(n_ms2, -1, dtype=np.int32)
-        ms2_canon_ids = np.full(n_ms2, -1, dtype=np.int32)
-        ms2_charges = np.full(n_ms2, _CHARGE_NONE, dtype=np.int32)
-        anns = scan.annotations
-        charges = scan.psm_charges
-        for idx_i, row_pos in enumerate(ms2_pos.tolist()):
-            chg = charges[row_pos]
-            if chg is not None:
-                ms2_charges[idx_i] = int(chg)
-            ann = anns[row_pos]
-            raw = ann.strip() if ann is not None else ""
-            if not raw:
-                unannotated_ms2_psms += 1
-                continue
-            raw_id = raw_to_id.get(raw)
-            if raw_id is None:
-                raw_id = len(raw_to_id)
-                raw_to_id[raw] = raw_id
-            ms2_raw_ids[idx_i] = raw_id
-            canon = canon_cache.get(raw)
-            if canon is None:
-                canon = canonicalize_peptide_sequence(raw)
-                canon_cache[raw] = canon
-            tmp_id = canon_to_tmp_id.get(canon)
-            if tmp_id is None:
-                tmp_id = len(canon_peps)
-                canon_to_tmp_id[canon] = tmp_id
-                canon_peps.append(canon)
-                canon_counts.append(1)
-            else:
-                canon_counts[tmp_id] += 1
-            ms2_canon_ids[idx_i] = tmp_id
-            annotated_ms2_psms += 1
-
+        ms2_raw_ids, ms2_canon_ids, ms2_charges = scan_index.index_file(
+            scan.annotations, scan.psm_charges, ms2_pos.tolist()
+        )
         keep_indices = (
             scan.indices
             if scan.has_ms1 and scan.precursor_pos is None
@@ -3342,104 +3546,28 @@ def split_mzpeak_files(
         )
         del scan
 
-    num_unique_raw = len(raw_to_id)
-    del raw_to_id, canon_cache, canon_to_tmp_id
-
-    if total_ms2_psms == 0 or annotated_ms2_psms == 0:
-        raise ValueError(
-            "Input archive(s) contain zero annotated MS2 spectra; "
-            "cannot split dataset"
-        )
-
-    sort_order = sorted(range(len(canon_peps)), key=canon_peps.__getitem__)
-    sorted_peps = [canon_peps[i] for i in sort_order]
-    psm_weights = np.asarray(
-        [canon_counts[i] for i in sort_order], dtype=np.int64
-    )
-    canonical_lengths = np.asarray(
-        [len(seq) for seq in sorted_peps], dtype=np.int32
-    )
-    tmp_to_sorted = np.empty(len(sort_order), dtype=np.int32)
-    for sorted_idx, tmp_idx in enumerate(sort_order):
-        tmp_to_sorted[tmp_idx] = sorted_idx
-    del canon_peps, canon_counts, sort_order
-
-    targets = resolve_split_targets(cfg, total_ms2_psms)
-    graph = build_similarity_graph(
-        sorted_peps,
-        max_edit_distance=cfg.max_edit_distance,
-        link_substrings=cfg.link_substrings,
-        min_substring_length=cfg.min_substring_length,
-    )
-    del sorted_peps
-    cluster_res = cluster_peptides(
-        graph,
-        psm_weights,
-        targets,
-        max_cluster_fraction=cfg.max_cluster_fraction,
-        seed=cfg.seed,
-    )
-    assignment = assign_clusters_to_splits(
-        cluster_res,
-        psm_weights,
-        targets,
-        num_unannotated=unannotated_ms2_psms,
-        seed=cfg.seed,
+    plan = _plan_file_splits(
+        scan_index,
+        [
+            (fs.ms2_raw_ids, fs.ms2_canon_ids, fs.ms2_charges)
+            for fs in file_states
+        ],
+        cfg,
     )
 
-    pep_split_by_tmp = assignment.peptide_splits[tmp_to_sorted]
-    del tmp_to_sorted
-    raw_split_mask = np.zeros(num_unique_raw, dtype=np.uint8)
-    charge_hists: list[dict[int | str, int]] = [{}, {}, {}]
     split_masks: list[np.ndarray] = []
     allow_dropped_by_file: list[bool] = []
     window_records: list[MS1SelectionConfig] = []
     any_fallback = False
-    unann_cursor = 0
 
-    for fs in file_states:
+    for fs, ms2_splits in zip(
+        file_states, plan.ms2_splits_by_file, strict=True
+    ):
         mask = np.zeros(fs.num_spectra, dtype=np.uint8)
-        n_ms2 = len(fs.ms2_positions)
-        ms2_splits = np.empty(n_ms2, dtype=np.int8)
-        ann_mask = fs.ms2_canon_ids >= 0
-        if np.any(ann_mask):
-            ann_splits = pep_split_by_tmp[fs.ms2_canon_ids[ann_mask]]
-            ms2_splits[ann_mask] = ann_splits
-            raw_split_mask[fs.ms2_raw_ids[ann_mask]] |= np.uint8(
-                1
-            ) << ann_splits.astype(np.uint8)
-        if not bool(np.all(ann_mask)):
-            unann_mask = ~ann_mask
-            n_unann_f = int(np.count_nonzero(unann_mask))
-            ms2_splits[unann_mask] = assignment.unannotated_splits[
-                unann_cursor : unann_cursor + n_unann_f
-            ]
-            unann_cursor += n_unann_f
-
-        if n_ms2 > 0:
+        if len(fs.ms2_positions) > 0:
             mask[fs.ms2_positions] |= np.uint8(1) << ms2_splits.astype(
                 np.uint8
             )
-            for s_idx in range(3):
-                sel = ms2_splits == s_idx
-                if not np.any(sel):
-                    continue
-                chgs = fs.ms2_charges[sel]
-                unk_n = int(np.count_nonzero(chgs == _CHARGE_NONE))
-                if unk_n:
-                    charge_hists[s_idx]["unknown"] = (
-                        charge_hists[s_idx].get("unknown", 0) + unk_n
-                    )
-                known = chgs[chgs != _CHARGE_NONE]
-                if len(known) > 0:
-                    uniq_c, cnt_c = np.unique(known, return_counts=True)
-                    for c_val, cnt in zip(
-                        uniq_c.tolist(), cnt_c.tolist(), strict=True
-                    ):
-                        charge_hists[s_idx][c_val] = (
-                            charge_hists[s_idx].get(c_val, 0) + cnt
-                        )
-
         allow_drop = False
         if fs.has_ms1:
             eff_cfg, use_fb = _resolve_file_ms1_window(fs, override_ms1_cfg)
@@ -3457,11 +3585,11 @@ def split_mzpeak_files(
         split_masks.append(mask)
         allow_dropped_by_file.append(allow_drop)
 
-    del file_states, pep_split_by_tmp
+    del file_states
 
     out_dir = Path(output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    active_splits = targets.active_splits
+    active_splits = plan.targets.active_splits
     output_paths = {
         sid: out_dir / f"{prefix}_{SPLIT_NAMES[sid]}.mzpeak"
         for sid in active_splits
@@ -3534,12 +3662,11 @@ def split_mzpeak_files(
 
     warnings = [
         f"Split '{SPLIT_NAMES[sid]}' had non-zero target "
-        f"({targets.as_tuple[sid]}) but received 0 spectra; "
+        f"({plan.targets.as_tuple[sid]}) but received 0 spectra; "
         "wrote an empty .mzpeak archive."
         for sid in active_splits
         if write_stats[sid].ms2_count == 0
     ]
-
     output_files = {
         SPLIT_NAMES[sid]: (
             str(output_paths[sid]) if sid in output_paths else None
@@ -3558,34 +3685,114 @@ def split_mzpeak_files(
         )
         for sid in range(3)
     }
-    raw_by_split = {
-        SPLIT_NAMES[sid]: int(
-            np.count_nonzero((raw_split_mask & np.uint8(1 << sid)) != 0)
+    return _finalize_split_report(
+        config=cfg,
+        plan=plan,
+        input_ms1_spectra=input_ms1_spectra,
+        output_files=output_files,
+        ms1_by_split=ms1_by_split,
+        sf_by_split=sf_by_split,
+        warnings=warnings,
+        report_path=report_path,
+        stats_path=stats_path,
+    )
+
+
+def split_mgf_files(
+    input_paths: Sequence[str | Path],
+    output_dir: str | Path,
+    output_prefix: str,
+    *,
+    config: SplitConfig | None = None,
+    report_path: str | Path | None = None,
+    stats_path: str | Path | None = None,
+) -> SplitReport:
+    """Split one or more ``.mgf`` files into sequence-disjoint sets.
+
+    Inputs are sorted deterministically by ``(path.name, str(path))``.
+    Pass 1 scans ``SEQ=`` and ``CHARGE=`` headers without parsing peaks;
+    Pass 2 copies raw ``BEGIN IONS``..``END IONS`` blocks verbatim into
+    ``<output_dir>/<output_prefix>_{train,val,test}.mgf`` for active
+    splits only (omitting ``0``-target splits).
+
+    Parameters
+    ----------
+    input_paths : sequence of str or Path
+        Input ``.mgf`` file paths (at least one).
+    output_dir : str or Path
+        Destination directory for split ``.mgf`` files.
+    output_prefix : str
+        Filename prefix for emitted split files.
+    config : SplitConfig or None, default=None
+        Split configuration; defaults to ``SplitConfig()`` (80/10/10).
+    report_path : str or Path or None, default=None
+        Optional destination path for ``split_report.txt``.
+    stats_path : str or Path or None, default=None
+        Optional destination path for ``split_stats.json``.
+
+    Returns
+    -------
+    SplitReport
+        Full diagnostics and residual leakage audit report.
+
+    Raises
+    ------
+    ValueError
+        If ``input_paths`` is empty, ``output_prefix`` is blank, MGF
+        framing is malformed, or zero annotated MS2 spectra are present.
+    """
+    from massivekb_extractor.mgf_io import (
+        partition_mgf_files,
+        scan_mgf_metadata,
+    )
+
+    cfg = config if config is not None else SplitConfig()
+    sorted_paths, prefix = _validate_split_io_args(input_paths, output_prefix)
+
+    scan_index = _Ms2ScanIndex()
+    file_ms2_arrays: list[tuple[np.ndarray, np.ndarray, np.ndarray]] = []
+    for path in sorted_paths:
+        scan = scan_mgf_metadata(path)
+        file_ms2_arrays.append(
+            scan_index.index_file(scan.annotations, scan.charges)
+        )
+
+    plan = _plan_file_splits(scan_index, file_ms2_arrays, cfg)
+    del file_ms2_arrays
+
+    out_dir = Path(output_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    active_splits = plan.targets.active_splits
+    output_paths = {
+        sid: out_dir / f"{prefix}_{SPLIT_NAMES[sid]}.mgf"
+        for sid in active_splits
+    }
+    written_counts = partition_mgf_files(
+        sorted_paths, plan.ms2_splits_by_file, output_paths
+    )
+
+    warnings = [
+        f"Split '{SPLIT_NAMES[sid]}' had non-zero target "
+        f"({plan.targets.as_tuple[sid]}) but received 0 spectra; "
+        "wrote an empty .mgf file."
+        for sid in active_splits
+        if written_counts[sid] == 0
+    ]
+    output_files = {
+        SPLIT_NAMES[sid]: (
+            str(output_paths[sid]) if sid in output_paths else None
         )
         for sid in range(3)
     }
-    charge_by_split = {SPLIT_NAMES[sid]: charge_hists[sid] for sid in range(3)}
-
-    report = compute_split_report(
+    zeros = dict.fromkeys(SPLIT_NAMES, 0)
+    return _finalize_split_report(
         config=cfg,
-        graph=graph,
-        assignment=assignment,
-        canonical_lengths=canonical_lengths,
-        psm_weights=psm_weights,
-        unique_raw_annotations=num_unique_raw,
-        input_ms1_spectra=input_ms1_spectra,
+        plan=plan,
+        input_ms1_spectra=0,
         output_files=output_files,
-        unique_raw_annotations_by_split=raw_by_split,
-        ms1_spectra_by_split=ms1_by_split,
-        source_files_by_split=sf_by_split,
-        charge_histograms_by_split=charge_by_split,
+        ms1_by_split=zeros,
+        sf_by_split=zeros,
         warnings=warnings,
+        report_path=report_path,
+        stats_path=stats_path,
     )
-
-    if report_path is not None:
-        _atomic_write_text(report_path, format_split_report(report))
-    if stats_path is not None:
-        _atomic_write_text(
-            stats_path, json.dumps(report.to_dict(), indent=2) + "\n"
-        )
-    return report

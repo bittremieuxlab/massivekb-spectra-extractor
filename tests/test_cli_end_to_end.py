@@ -1140,6 +1140,134 @@ def test_split_spectra_cli_single_and_multi_input(
         )
 
 
+def _write_cli_split_mgf(
+    path: Path,
+    annotations: list[str],
+) -> Path:
+    records = [
+        make_test_record(
+            spectrum_index=idx,
+            dataset_id="MSV000080001",
+            run_id="MSV000080001/peak/run1.mzML",
+            source_file="run1.mzML",
+            scan_number=idx + 1,
+            ms_level=2,
+            rt_sec=10.0 + idx,
+            precursor_mz=450.0 + idx,
+            precursor_charge=2 + (idx % 2),
+            annotation=ann,
+        )
+        for idx, ann in enumerate(annotations)
+    ]
+    from massivekb_extractor.mgf_io import write_mgf_file
+
+    write_mgf_file(records, path)
+    return path
+
+
+def test_split_spectra_cli_mgf_mode(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    in_dir = tmp_path / "mgf_in"
+    in_dir.mkdir()
+    _write_cli_split_mgf(
+        in_dir / "part1.mgf",
+        ["AAAAAAAA", "CCCCCCCC", "DDDDDDDD", "EEEEEEEE"],
+    )
+    _write_cli_split_mgf(
+        in_dir / "part2.mgf",
+        ["FFFFFFFF", "GGGGGGGG", "HHHHHHHH", "KKKKKKKK"],
+    )
+
+    # (a) 2-way MGF split ignores MS1/compression flags and omits test.
+    out_two = tmp_path / "mgf_two"
+    capsys.readouterr()
+    assert (
+        split_spectra_main(
+            [
+                "--input-dir",
+                str(in_dir),
+                "--output-dir",
+                str(out_two),
+                "--output-prefix",
+                "cohort",
+                "--output-format",
+                "mgf",
+                "--val-size",
+                "2",
+                "--test-size",
+                "0",
+                "--ms1-flanking-scans",
+                "1",
+                "--ms1-rt-window",
+                "30",
+                "--compression-level",
+                "1",
+            ]
+        )
+        == 0
+    )
+    stdout = capsys.readouterr().out
+    assert "Split 2 MGF files" in stdout
+    assert (out_two / "cohort_train.mgf").is_file()
+    assert (out_two / "cohort_val.mgf").is_file()
+    assert not (out_two / "cohort_test.mgf").exists()
+    assert (out_two / "split_report.txt").is_file()
+    assert (out_two / "split_stats.json").is_file()
+
+    stats_two = json.loads(
+        (out_two / "split_stats.json").read_text(encoding="utf-8")
+    )
+    assert stats_two["input"]["total_ms2_psms"] == 8
+    assert stats_two["splits"]["train"]["actual_psms"] == 6
+    assert stats_two["splits"]["val"]["actual_psms"] == 2
+    assert stats_two["splits"]["test"]["actual_psms"] == 0
+    assert stats_two["leakage"]["canonical_peptide_overlap"] == 0
+
+    seqs_by_split: dict[str, set[str]] = {}
+    for sname in ("train", "val"):
+        with mgf.MGF(str(out_two / f"cohort_{sname}.mgf")) as reader:
+            specs = list(reader)
+        assert len(specs) == stats_two["splits"][sname]["actual_psms"]
+        seqs_by_split[sname] = {s["params"]["seq"] for s in specs}
+    assert not (seqs_by_split["train"] & seqs_by_split["val"])
+
+    # (b) --input-dir == --output-dir excludes stale cohort_*.mgf.
+    for sname in ("train", "val", "test"):
+        (in_dir / f"cohort_{sname}.mgf").write_text(
+            "BEGIN IONS\nTITLE=stale\nSEQ=ZZZZZZZZ\n100 10\nEND IONS\n",
+            encoding="utf-8",
+        )
+    assert (
+        split_spectra_main(
+            [
+                "--input-dir",
+                str(in_dir),
+                "--output-dir",
+                str(in_dir),
+                "--output-prefix",
+                "cohort",
+                "--output-format",
+                "mgf",
+                "--val-size",
+                "2",
+                "--test-size",
+                "2",
+            ]
+        )
+        == 0
+    )
+    stats_rerun = json.loads(
+        (in_dir / "split_stats.json").read_text(encoding="utf-8")
+    )
+    assert stats_rerun["input"]["total_ms2_psms"] == 8
+    for sname in ("train", "val", "test"):
+        assert "ZZZZZZZZ" not in (in_dir / f"cohort_{sname}.mgf").read_text(
+            encoding="utf-8"
+        )
+
+
 def test_cli_asymmetric_ms1_flanking_and_no_ms1_roundtrip(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
