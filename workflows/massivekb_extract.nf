@@ -339,9 +339,7 @@ workflow MASSIVEKB_EXTRACT {
         }
     }
 
-    def split_dataset_flag = parseBoolParam('--split_dataset', params.split_dataset)
     def split_enabled = (
-        split_dataset_flag ||
         params.split_ratios != null ||
         params.val_size != null ||
         params.test_size != null
@@ -419,8 +417,6 @@ workflow MASSIVEKB_EXTRACT {
             if (test_num > 0L) {
                 active_split_names << 'test'
             }
-        } else {
-            effective_ratios_str = '80,10,10'
         }
 
         if (

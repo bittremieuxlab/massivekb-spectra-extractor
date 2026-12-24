@@ -83,7 +83,7 @@ def test_nextflow_stub_run_outdir_and_branches(tmp_path: Path) -> None:
         "source_coverage_stats.json",
     ]
 
-    # Explicit --outdir + uncapped (k=0 skips FILTER_PSMS) + --split_dataset.
+    # Explicit --outdir + uncapped (k=0 skips FILTER_PSMS) + --split_ratios.
     split_cwd = tmp_path / "split_stub_run"
     split_cwd.mkdir()
     outdir = split_cwd / "custom_results"
@@ -95,7 +95,8 @@ def test_nextflow_stub_run_outdir_and_branches(tmp_path: Path) -> None:
         str(outdir),
         "--max_psms_per_peptidoform",
         "0",
-        "--split_dataset",
+        "--split_ratios",
+        "80,10,10",
         "-stub-run",
     )
     assert res_split.returncode == 0, res_split.stdout + res_split.stderr
@@ -121,7 +122,6 @@ def test_nextflow_stub_run_outdir_and_branches(tmp_path: Path) -> None:
         str(mgf_stub_out),
         "--output_format",
         "mgf",
-        "--split_dataset",
         "--val_size",
         "2",
         "--test_size",
@@ -649,7 +649,6 @@ def test_nextflow_uncapped_proforma_and_split_with_asymmetric_ms1(
         "1,0",
         "--ms1_rt_window",
         "30,0",
-        "--split_dataset",
         "--val_size",
         "2",
         "--test_size",
@@ -924,7 +923,6 @@ def test_nextflow_multi_metadata_tsv_combine_and_joint_filtering(
             [
                 "--task_id",
                 "badsplit",
-                "--split_dataset",
                 "--val_size",
                 "2",
             ],
@@ -1007,7 +1005,6 @@ def test_nextflow_split_mgf_end_to_end(tmp_path: Path) -> None:
         "mgf",
         "--ms1_flanking_scans",
         "1",
-        "--split_dataset",
         "--val_size",
         "2",
         "--test_size",

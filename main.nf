@@ -57,9 +57,8 @@ def helpMessage() {
       --download_cache_dir             Optional write-through download cache for fast reruns
       --retry_failed                   Optional failed_processes.csv to retry only failed runs
 
-    Dataset Splitting (optional; disabled by default):
-      --split_dataset                  Enable sequence-disjoint train/val/test splitting (default: false)
-      --split_ratios                   Train,val,test canonical peptide ratios, e.g. '80,10,10' (default: null -> 80,10,10)
+    Dataset Splitting (optional; enabled by --split_ratios or --val_size/--test_size):
+      --split_ratios                   Train,val,test canonical peptide ratios, e.g. '80,10,10' (default: null)
       --val_size                       Absolute validation canonical peptide target; pair with --test_size (default: null)
       --test_size                      Absolute test canonical peptide target; pair with --val_size (default: null)
       --split_max_edit_distance        Max normalized Levenshtein distance in [0, 1) (default: 0.2)
@@ -93,13 +92,7 @@ def logCompletionSummary() {
     def default_stem = resolveDefaultTaskStem(params.task_id)
     def effective_prefix = params.output_prefix ?: "massivekb_${default_stem}"
     def outdir_str = params.outdir ? params.outdir.toString() : "results_${default_stem}"
-    def split_flag = (
-        (params.split_dataset instanceof Boolean)
-            ? params.split_dataset
-            : (params.split_dataset != null && params.split_dataset.toString().trim().toLowerCase() == 'true')
-    )
     def split_enabled = (
-        split_flag ||
         params.split_ratios != null ||
         params.val_size != null ||
         params.test_size != null

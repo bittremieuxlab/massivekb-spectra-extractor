@@ -30,6 +30,7 @@ def test_nextflow_config_schema_and_help_parameter_parity() -> None:
             cfg_params[m.group(1)] = m.group(2).strip()
 
     assert set(cfg_params) == set(schema_params)
+    assert "split_dataset" not in cfg_params
     for name, raw_val in cfg_params.items():
         cfg_norm = raw_val.strip("'\"")
         sval = schema_params[name]
