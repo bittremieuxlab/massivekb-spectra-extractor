@@ -220,7 +220,7 @@ flowchart TD
 3. **`GROUP_TSV`**: Ensures peptide annotations are in ProForma 2.0, deduplicates LC-MS runs, optionally filters to `--retry_failed`, and partitions runs into dataset-scoped batches (`--runs_per_task`) along with a `manifest.tsv`.
 4. **`EXTRACT_RUN`** *(parallel)*: Processes up to `--max_download_forks` batches concurrently—checking `--local_mirror_dir` and `--download_cache_dir` before FTP—and extracts target MS2 spectra plus optional flanking MS1 scans. Per-run errors are isolated so one bad file does not abort the rest of its batch.
 5. **`MERGE_SPECTRA`** *(default)*: Combines all extracted batches into a single `<output_prefix>.mzpeak` (or `.mgf`) archive.
-6. **`SPLIT_SPECTRA`** *(optional, when `--split_dataset`, `--split_ratios`, `--val_size`, or `--test_size` is set)*: Replaces `MERGE_SPECTRA` and partitions extracted `.mzpeak` batches directly into sequence-disjoint, similarity-aware `<output_prefix>_{train,val,test}.mzpeak` archives (omitting `0`-target splits), preserving parent and flanking MS1 scans, enforcing PTM/charge/`I-L`/`N-D`/`Q-E` canonical disjointness, and emitting `split_report.txt` and `split_stats.json`.
+6. **`SPLIT_SPECTRA`** *(optional, when `--split_dataset`, `--split_ratios`, `--val_size`, or `--test_size` is set)*: Replaces `MERGE_SPECTRA` and partitions extracted `.mzpeak` batches directly into sequence-disjoint, similarity-aware `<output_prefix>_{train,val,test}.mzpeak` archives (omitting `0`-target splits).
 7. **`SUMMARIZE_RUNS`**: Writes `processing_summary.txt` (including a source-coverage section when `FILTER_PSMS` ran) and `failed_processes.csv` (which can be passed to `--retry_failed` to reprocess only failed runs).
 
 ## Output Format (mzPeak)

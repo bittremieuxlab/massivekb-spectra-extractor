@@ -46,7 +46,7 @@ def helpMessage() {
       --max_retries                    Nextflow retries on transient failures (default: 3)
       --proteosafe_url                 ProteoSAFe DownloadResult URL
       --proteosafe_view                ProteoSAFe result view (default: candidate_library_spectra)
-      --http_timeout                   HTTP timeout in seconds (default: 60)
+      --http_timeout                   HTTP timeout in seconds (default: 600)
       --http_max_retries               HTTP retry count for metadata download (default: 3)
       --ftp_host                       FTP hostname (default: massive-ftp.ucsd.edu)
       --ftp_timeout                    FTP socket timeout in seconds (default: 60)

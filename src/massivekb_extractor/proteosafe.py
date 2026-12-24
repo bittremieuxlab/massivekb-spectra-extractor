@@ -20,7 +20,7 @@ from massivekb_extractor import __version__
 
 DEFAULT_PROTEOSAFE_URL = "https://massive.ucsd.edu/ProteoSAFe/DownloadResult"
 DEFAULT_PROTEOSAFE_VIEW = "candidate_library_spectra"
-DEFAULT_HTTP_TIMEOUT = 60.0
+DEFAULT_HTTP_TIMEOUT = 600.0
 DEFAULT_HTTP_MAX_RETRIES = 3
 DEFAULT_HTTP_BACKOFF_SEC = 5.0
 
@@ -136,7 +136,7 @@ def download_proteosafe_metadata(
         (defaults to ``DEFAULT_PROTEOSAFE_URL``).
     view : str, default='candidate_library_spectra'
         ProteoSAFe result view name to request.
-    timeout : float, default=60.0
+    timeout : float, default=600.0
         HTTP request timeout in seconds.
     max_retries : int, default=3
         Maximum HTTP download attempts for transient errors.

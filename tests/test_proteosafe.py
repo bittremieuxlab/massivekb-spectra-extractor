@@ -12,6 +12,7 @@ from typing import Any
 import pytest
 
 from massivekb_extractor.proteosafe import (
+    DEFAULT_HTTP_TIMEOUT,
     MetadataDownloadError,
     download_proteosafe_metadata,
     validate_task_id,
@@ -213,3 +214,22 @@ def test_download_proteosafe_rejects_non_http_url_scheme(
             tmp_path / "out.tsv",
             base_url="file:///etc/passwd",
         )
+
+
+def test_download_proteosafe_default_timeout_handles_slow_responses(
+    tmp_path: Path,
+) -> None:
+    payload = _make_zip_bytes({"spectra.tsv": b"filename\tscan\nr.mzML\t1\n"})
+    seen_timeouts: list[float] = []
+
+    def _opener(_req: Any, timeout: float = 0.0) -> io.BytesIO:
+        seen_timeouts.append(timeout)
+        return io.BytesIO(payload)
+
+    assert pytest.approx(600.0) == DEFAULT_HTTP_TIMEOUT
+    download_proteosafe_metadata(
+        "slow_task",
+        tmp_path / "slow.tsv",
+        opener=_opener,
+    )
+    assert seen_timeouts == [pytest.approx(600.0)]

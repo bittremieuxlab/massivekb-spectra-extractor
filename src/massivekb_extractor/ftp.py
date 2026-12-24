@@ -12,7 +12,7 @@ import time
 import uuid
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from ftplib import FTP, error_perm, error_temp
+from ftplib import FTP, FTP_TLS, error_perm, error_temp
 from pathlib import Path
 from typing import Any
 
@@ -222,7 +222,7 @@ def _ftp_location_uri(host: str, root: str, normalized_path: str) -> str:
 
 
 def _default_ftp_factory(host: str, timeout: float) -> FTP:
-    return FTP(host, timeout=timeout)
+    return FTP_TLS(host, timeout=timeout)
 
 
 def _ensure_within_dir(base_dir: Path, candidate: Path) -> Path:
@@ -415,6 +415,7 @@ class FTPDownloader:
         self.sleep_fn = sleep_fn
         self._conn: Any = None
         self._dataset_roots: dict[str, str] = {}
+        self._fallback_plain_ftp: bool = False
 
     def __enter__(self) -> FTPDownloader:
         return self
@@ -437,10 +438,38 @@ class FTPDownloader:
     def _get_connection(self) -> tuple[Any, bool]:
         if self._conn is not None:
             return self._conn, True
-        conn = self.ftp_factory(self.host, self.timeout)
-        entered = conn.__enter__()
+        use_default = self.ftp_factory is _default_ftp_factory
+        if use_default and self._fallback_plain_ftp:
+            conn: Any = FTP(self.host, timeout=self.timeout)
+        else:
+            conn = self.ftp_factory(self.host, self.timeout)
+        entered: Any = conn.__enter__()
+        use_tls = hasattr(entered, "auth") and hasattr(entered, "prot_p")
+        if use_tls:
+            try:
+                entered.auth()
+            except error_perm:
+                with contextlib.suppress(Exception):
+                    conn.__exit__(None, None, None)
+                if not use_default:
+                    raise
+                logger.info(
+                    "FTP server %s rejected AUTH TLS; falling back to "
+                    "plain FTP",
+                    self.host,
+                )
+                self._fallback_plain_ftp = True
+                conn = FTP(self.host, timeout=self.timeout)
+                entered: Any = conn.__enter__()
+                use_tls = False
+            except BaseException:
+                with contextlib.suppress(Exception):
+                    conn.__exit__(None, None, None)
+                raise
         try:
             entered.login()
+            if use_tls:
+                entered.prot_p()
             if hasattr(entered, "voidcmd"):
                 entered.voidcmd("TYPE I")
         except BaseException:

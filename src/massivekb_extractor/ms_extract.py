@@ -777,6 +777,25 @@ class _OfflineCV:
 _OFFLINE_CV = _OfflineCV()
 
 
+class _SafeMzXML(mzxml.MzXML):
+    """Avoid pyteomics KeyError on empty ``<peaks/>`` when lazy-decoding."""
+
+    def _decode_peaks(self, info: dict[str, Any]) -> None:
+        if not self.decode_binary and isinstance(
+            info.get("peaks"), (dict, list)
+        ):
+            peaks_obj = info.pop("peaks")
+            arrays = (
+                peaks_obj[0]
+                if isinstance(peaks_obj, list) and peaks_obj
+                else (peaks_obj if isinstance(peaks_obj, dict) else {})
+            )
+            for key in self._array_keys:
+                info[key] = arrays.get(key)
+            return
+        super()._decode_peaks(info)
+
+
 @contextmanager
 def _open_reader(
     path: Path,
@@ -786,7 +805,7 @@ def _open_reader(
     use_index: bool,
     decode_binary: bool,
 ) -> Generator[Any, None, None]:
-    reader_cls = mzml.MzML if fmt == "mzml" else mzxml.MzXML
+    reader_cls = mzml.MzML if fmt == "mzml" else _SafeMzXML
     extra_kwargs: dict[str, Any] = {"cv": _OFFLINE_CV} if fmt == "mzml" else {}
     if is_gz:
         with (

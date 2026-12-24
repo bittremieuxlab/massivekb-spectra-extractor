@@ -530,3 +530,91 @@ def test_ftp_closes_fresh_connection_when_size_fails_transiently(
     assert dl.local_path.read_bytes() == payload
     assert calls == 2
     assert len(closed) >= 1
+
+
+def test_ftp_downloader_negotiates_explicit_tls_and_prot_p(
+    tmp_path: Path,
+) -> None:
+    payload = b"<mzML>ftps</mzML>"
+
+    class _FakeFTPS(_FakeFTP):
+        def __init__(self) -> None:
+            super().__init__({"z01/MSV000080001/ccms_peak/r1.mzML": payload})
+            self.tls_control = False
+            self.tls_data = False
+            self.steps: list[str] = []
+
+        def auth(self) -> str:
+            self.tls_control = True
+            self.steps.append("AUTH")
+            return "234 AUTH TLS OK"
+
+        def login(self) -> None:
+            if not self.tls_control:
+                raise error_temp("421 TLS is required")
+            self.steps.append("LOGIN")
+
+        def prot_p(self) -> str:
+            if not self.tls_control:
+                raise error_perm("503 AUTH required before PROT")
+            self.tls_data = True
+            self.steps.append("PROT P")
+            return "200 OK"
+
+        def voidcmd(self, cmd: str) -> str:
+            self.steps.append(cmd)
+            return super().voidcmd(cmd)
+
+        def retrbinary(self, cmd: str, callback: Any) -> None:
+            if not self.tls_data:
+                raise error_perm("522 Data connection must be encrypted")
+            super().retrbinary(cmd, callback)
+
+    ftps = _FakeFTPS()
+    dl = fetch_spectrum_file(
+        "MSV000080001/ccms_peak/r1.mzML",
+        dest_dir=tmp_path,
+        max_retries=1,
+        ftp_factory=lambda _h, _t: ftps,
+        sleep_fn=lambda _s: None,
+    )
+    assert dl.local_path.read_bytes() == payload
+    assert ftps.steps == ["AUTH", "LOGIN", "PROT P", "TYPE I"]
+
+
+def test_default_ftp_factory_uses_ftps_and_falls_back_on_plain_server(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import massivekb_extractor.ftp as ftp_mod
+
+    payload = b"<mzML>plain-fallback</mzML>"
+    ftps_closed: list[bool] = []
+    plain_ftp = _FakeFTP({"v01/MSV000080001/peak/r1.mzML": payload})
+
+    class _NoTLSFTPS(_FakeFTP):
+        def __init__(self, _host: str, timeout: float = 60.0) -> None:
+            super().__init__({})
+            self.timeout = timeout
+
+        def auth(self) -> str:
+            raise error_perm("500 AUTH not understood")
+
+        def prot_p(self) -> str:
+            raise AssertionError("prot_p must not be called after AUTH fails")
+
+        def __exit__(self, *_args: Any) -> None:
+            ftps_closed.append(True)
+
+    monkeypatch.setattr(ftp_mod, "FTP_TLS", _NoTLSFTPS)
+    monkeypatch.setattr(ftp_mod, "FTP", lambda _h, timeout=60.0: plain_ftp)
+
+    dl = fetch_spectrum_file(
+        "MSV000080001/peak/r1.mzML",
+        dest_dir=tmp_path,
+        max_retries=1,
+        sleep_fn=lambda _s: None,
+    )
+    assert dl.local_path.read_bytes() == payload
+    assert ftps_closed == [True]
+    assert "TYPE I" in plain_ftp.voidcmds

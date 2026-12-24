@@ -1004,3 +1004,61 @@ def test_streaming_parent_only_stops_early_and_mzxml_asymmetric(
     )
     assert [r.scan_number for r in early_recs] == [1, 2]
     assert early_recs[1].precursor_spectrum_index == 0
+
+
+def test_mzxml_empty_nil_peaks_does_not_crash_streaming(
+    tmp_path: Path,
+) -> None:
+    import base64
+    import struct
+
+    peaks_bin = base64.b64encode(
+        struct.pack(">4f", 150.25, 100.0, 250.5, 200.0)
+    ).decode("ascii")
+    mzxml_text = (
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<mzXML xmlns="http://sashimi.sourceforge.net/schema_revision/'
+        'mzXML_3.2" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">\n'
+        '  <msRun scanCount="3">\n'
+        '    <scan num="1" msLevel="1" peaksCount="2" polarity="+" '
+        'retentionTime="PT10.0S">\n'
+        '      <peaks precision="32" byteOrder="network" '
+        f'pairOrder="m/z-int">{peaks_bin}</peaks>\n'
+        '      <scan num="2" msLevel="2" peaksCount="0" polarity="+" '
+        'retentionTime="PT10.5S">\n'
+        '        <precursorMz precursorScanNum="1" precursorCharge="2">'
+        "500.0</precursorMz>\n"
+        '        <peaks xsi:nil="true" compressionType="none" '
+        'compressedLen="0" precision="32" byteOrder="network" '
+        'contentType="m/z-int"/>\n'
+        "      </scan>\n"
+        '      <scan num="3" msLevel="2" peaksCount="2" polarity="+" '
+        'retentionTime="PT11.0S">\n'
+        '        <precursorMz precursorScanNum="1" precursorCharge="2">'
+        "450.2</precursorMz>\n"
+        '        <peaks precision="32" byteOrder="network" '
+        f'pairOrder="m/z-int">{peaks_bin}</peaks>\n'
+        "      </scan>\n"
+        "    </scan>\n"
+        "  </msRun>\n"
+        "</mzXML>\n"
+    )
+    mzxml_path = tmp_path / "with_nil_peaks.mzXML"
+    mzxml_path.write_text(mzxml_text, encoding="utf-8")
+
+    # Extracting both an unrelated scan after a nil-peaks scan and the
+    # empty nil-peaks scan itself must succeed without KeyError.
+    recs = extract_run_spectra(
+        mzxml_path,
+        run_id="MSV000079514/with_nil_peaks.mzXML",
+        target_psms=[
+            TargetPSM(scan=2, annotation="EMPTYSCAN", charge=2),
+            TargetPSM(scan=3, annotation="VALIDSCAN", charge=2),
+        ],
+        ms1_config=MS1SelectionConfig(flanking_scans=1),
+    )
+    assert [r.scan_number for r in recs] == [1, 2, 3]
+    assert len(recs[1].mz_array) == 0
+    assert len(recs[1].intensity_array) == 0
+    assert len(recs[2].mz_array) == 2
+    assert recs[2].precursor_spectrum_index == 0

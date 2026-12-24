@@ -157,7 +157,7 @@
         },
         "http_timeout": {
           "type": "number",
-          "default": 60,
+          "default": 600,
           "exclusiveMinimum": 0,
           "description": "HTTP socket timeout in seconds for metadata downloads."
         },
