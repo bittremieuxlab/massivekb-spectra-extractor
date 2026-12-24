@@ -1,4 +1,4 @@
-"""Sequence-disjoint, similarity-aware PSM dataset splitting."""
+"""Sequence-disjoint, similarity-aware peptide dataset splitting."""
 
 from __future__ import annotations
 
@@ -126,17 +126,19 @@ def parse_split_ratios(raw: str) -> tuple[float, float, float]:
 
 @dataclass(frozen=True)
 class SplitConfig:
-    """Configuration for sequence-disjoint PSM dataset splitting.
+    """Configuration for sequence-disjoint peptide dataset splitting.
 
     Attributes
     ----------
     ratios : tuple[float, float, float] or None, default=(0.8, 0.1, 0.1)
-        Normalized ``(train, val, test)`` fractions summing to ``1.0``,
-        or ``None`` in absolute-size mode.
+        Normalized ``(train, val, test)`` unique canonical peptide
+        fractions summing to ``1.0``, or ``None`` in absolute-size mode.
     val_size : int or None, default=None
-        Explicit validation PSM target in absolute-size mode.
+        Explicit validation unique canonical peptide target in
+        absolute-size mode.
     test_size : int or None, default=None
-        Explicit test PSM target in absolute-size mode.
+        Explicit test unique canonical peptide target in absolute-size
+        mode.
     max_edit_distance : float, default=0.20
         Normalized Levenshtein threshold in ``[0.0, 1.0)``.
     link_substrings : bool, default=True
@@ -144,7 +146,7 @@ class SplitConfig:
     min_substring_length : int, default=6
         Minimum length for nested substring edges (``>= 1``).
     max_cluster_fraction : float, default=0.005
-        Maximum cluster weight cap as a fraction in ``(0.0, 1.0]``.
+        Maximum cluster peptide-count fraction cap in ``(0.0, 1.0]``.
     seed : int, default=42
         Non-negative random seed for deterministic splitting.
     """
@@ -248,10 +250,11 @@ class SplitConfig:
             Relative ratio specification (defaults to ``"80,10,10"``
             when neither ``val_size`` nor ``test_size`` is set).
         val_size : int or None, default=None
-            Explicit validation PSM count (must be paired with
-            ``test_size``).
+            Explicit validation canonical peptide count (must be paired
+            with ``test_size``).
         test_size : int or None, default=None
-            Explicit test PSM count (must be paired with ``val_size``).
+            Explicit test canonical peptide count (must be paired with
+            ``val_size``).
         max_edit_distance : float, default=0.20
             Normalized Levenshtein threshold in ``[0.0, 1.0)``.
         link_substrings : bool, default=True
@@ -302,16 +305,17 @@ class SplitConfig:
 
 @dataclass(frozen=True)
 class SplitTargets:
-    """Resolved integer PSM targets for ``(train, val, test)``.
+    """Resolved integer canonical peptide targets for ``(train, val, test)``.
 
     Attributes
     ----------
     train : int
-        Target PSM count for the training split.
+        Target unique canonical peptide count for the training split.
     val : int
-        Target PSM count for the validation split (may be ``0``).
+        Target unique canonical peptide count for validation (may be
+        ``0``).
     test : int
-        Target PSM count for the test split (may be ``0``).
+        Target unique canonical peptide count for test (may be ``0``).
     """
 
     train: int
@@ -337,48 +341,48 @@ class SplitTargets:
 
 
 def resolve_split_targets(
-    config: SplitConfig, total_psms: int
+    config: SplitConfig, total_peptides: int
 ) -> SplitTargets:
-    """Resolve integer PSM targets for a dataset of ``total_psms`` PSMs.
+    """Resolve integer canonical peptide targets for ``total_peptides``.
 
     Parameters
     ----------
     config : SplitConfig
         Validated split configuration.
-    total_psms : int
-        Total number of MS2 PSMs available to split.
+    total_peptides : int
+        Total number of unique canonical peptides available to split.
 
     Returns
     -------
     SplitTargets
-        Exact integer targets summing to ``total_psms``.
+        Exact integer peptide targets summing to ``total_peptides``.
 
     Raises
     ------
     ValueError
-        If ``total_psms`` cannot satisfy the requested non-zero splits
-        or leaves ``train <= 0``.
+        If ``total_peptides`` cannot satisfy the requested non-zero
+        splits or leaves ``train <= 0``.
     """
-    if isinstance(total_psms, bool) or total_psms <= 0:
-        raise ValueError(f"total_psms must be > 0, got {total_psms!r}")
+    if isinstance(total_peptides, bool) or total_peptides <= 0:
+        raise ValueError(f"total_peptides must be > 0, got {total_peptides!r}")
 
     if config.ratios is not None:
         _, r_val, r_test = config.ratios
         active_count = (
             1 + (1 if r_val > 0.0 else 0) + (1 if r_test > 0.0 else 0)
         )
-        if total_psms < active_count:
+        if total_peptides < active_count:
             raise ValueError(
-                f"Need at least {active_count} PSMs to populate all "
-                f"non-zero splits, got {total_psms}"
+                f"Need at least {active_count} unique canonical peptides "
+                f"to populate all non-zero splits, got {total_peptides}"
             )
-        t_val = round(r_val * total_psms)
-        t_test = round(r_test * total_psms)
+        t_val = round(r_val * total_peptides)
+        t_test = round(r_test * total_peptides)
         if r_val > 0.0 and t_val == 0:
             t_val = 1
         if r_test > 0.0 and t_test == 0:
             t_test = 1
-        t_train = total_psms - t_val - t_test
+        t_train = total_peptides - t_val - t_test
         min_val = 1 if r_val > 0.0 else 0
         min_test = 1 if r_test > 0.0 else 0
         # Ensure extreme fractional ratios cannot round train to zero.
@@ -389,18 +393,18 @@ def resolve_split_targets(
             elif t_test > min_test:
                 t_test -= 1
                 t_train += 1
-            else:  # pragma: no cover - guarded by total_psms >= active_count
+            else:  # pragma: no cover - guarded by total_peptides check
                 raise ValueError("Unable to allocate positive train target")
         return SplitTargets(train=t_train, val=t_val, test=t_test)
 
     assert config.val_size is not None and config.test_size is not None
     t_val = config.val_size
     t_test = config.test_size
-    t_train = total_psms - t_val - t_test
+    t_train = total_peptides - t_val - t_test
     if t_train <= 0:
         raise ValueError(
-            f"val_size ({t_val}) + test_size ({t_test}) >= total_psms "
-            f"({total_psms}); no PSMs left for train"
+            f"val_size ({t_val}) + test_size ({t_test}) >= total_peptides "
+            f"({total_peptides}); no peptides left for train"
         )
     return SplitTargets(train=t_train, val=t_val, test=t_test)
 
@@ -1428,8 +1432,6 @@ class ClusterResult:
         Largest raw connected component size in PSMs.
     oversized_components_partitioned : int
         Number of raw components partitioned by Louvain.
-    effective_max_cluster_psms : int
-        Effective PSM weight cap used during partitioning.
     effective_max_cluster_peptides : int
         Effective peptide count cap used during partitioning.
     """
@@ -1439,7 +1441,6 @@ class ClusterResult:
     raw_max_component_peptides: int
     raw_max_component_psms: int
     oversized_components_partitioned: int
-    effective_max_cluster_psms: int
     effective_max_cluster_peptides: int
 
 
@@ -1456,7 +1457,7 @@ class SplitAssignment:
     cluster_result : ClusterResult
         Clustering result used to build this assignment.
     targets : SplitTargets
-        Target PSM counts for ``(train, val, test)``.
+        Target canonical peptide counts for ``(train, val, test)``.
     """
 
     peptide_splits: np.ndarray
@@ -1474,19 +1475,21 @@ class SplitMetrics:
     name : str
         Split name (``"train"``, ``"val"``, or ``"test"``).
     output_file : str or None
-        Output ``.mzpeak`` path/name, or ``None`` when skipped.
-    target_psms : int
-        Requested target MS2 PSM count.
+        Output file path/name, or ``None`` when skipped.
+    target_peptides : int
+        Requested target unique canonical peptide count.
+    unique_canonical_peptides : int
+        Actual distinct canonical peptide sequences in this split.
+    actual_peptide_pct : float
+        Percentage of unique canonical peptides assigned to this split.
+    peptide_delta : int
+        ``unique_canonical_peptides - target_peptides``.
+    unique_raw_annotations : int
+        Distinct raw peptide annotations in this split.
     actual_psms : int
         Actual MS2 PSM count assigned (annotated + unannotated).
     actual_psm_pct : float
         Percentage of total MS2 PSMs assigned to this split.
-    psm_delta : int
-        ``actual_psms - target_psms``.
-    unique_canonical_peptides : int
-        Distinct canonical peptide sequences in this split.
-    unique_raw_annotations : int
-        Distinct raw peptide annotations in this split.
     clusters_assigned : int
         Distinct peptide clusters assigned to this split.
     ms1_spectra_written : int
@@ -1504,12 +1507,13 @@ class SplitMetrics:
 
     name: str
     output_file: str | None
-    target_psms: int
+    target_peptides: int
+    unique_canonical_peptides: int
+    actual_peptide_pct: float
+    peptide_delta: int
+    unique_raw_annotations: int
     actual_psms: int
     actual_psm_pct: float
-    psm_delta: int
-    unique_canonical_peptides: int
-    unique_raw_annotations: int
     clusters_assigned: int
     ms1_spectra_written: int
     total_spectra_written: int
@@ -1522,12 +1526,13 @@ class SplitMetrics:
         return {
             "name": self.name,
             "output_file": self.output_file,
-            "target_psms": self.target_psms,
+            "target_peptides": self.target_peptides,
+            "unique_canonical_peptides": self.unique_canonical_peptides,
+            "actual_peptide_pct": self.actual_peptide_pct,
+            "peptide_delta": self.peptide_delta,
+            "unique_raw_annotations": self.unique_raw_annotations,
             "actual_psms": self.actual_psms,
             "actual_psm_pct": self.actual_psm_pct,
-            "psm_delta": self.psm_delta,
-            "unique_canonical_peptides": self.unique_canonical_peptides,
-            "unique_raw_annotations": self.unique_raw_annotations,
             "clusters_assigned": self.clusters_assigned,
             "ms1_spectra_written": self.ms1_spectra_written,
             "total_spectra_written": self.total_spectra_written,
@@ -1550,7 +1555,6 @@ class SplitReport:
     min_substring_length: int
     max_cluster_fraction: float
     seed: int
-    effective_max_cluster_psms: int
     effective_max_cluster_peptides: int
     total_ms2_psms: int
     annotated_ms2_psms: int
@@ -1599,7 +1603,6 @@ class SplitReport:
                 "min_substring_length": self.min_substring_length,
                 "max_cluster_fraction": self.max_cluster_fraction,
                 "seed": self.seed,
-                "max_cluster_psms": self.effective_max_cluster_psms,
                 "max_cluster_peptides": self.effective_max_cluster_peptides,
             },
             "input": {
@@ -1834,22 +1837,18 @@ def _louvain_local_moves(
     weights: np.ndarray,
     deg: np.ndarray,
     inv_2m: float,
-    node_psms: np.ndarray,
     node_peps: np.ndarray,
-    cap_psm: int,
     cap_pep: int,
     rng: np.random.Generator,
 ) -> tuple[np.ndarray, bool]:
-    """Run size-bounded Phase 1 Louvain local moves."""
+    """Run peptide-cap-bounded Phase 1 Louvain local moves."""
     comm = list(range(n_nodes))
     sigma_tot = deg.astype(np.float64, copy=True).tolist()
-    comm_psms = node_psms.tolist()
     comm_peps = node_peps.tolist()
     deg_list = deg.tolist()
     indptr_list = indptr.tolist()
     indices_list = indices.tolist()
     weights_list = weights.tolist()
-    node_psms_list = comm_psms.copy()
     node_peps_list = comm_peps.copy()
 
     any_moved = False
@@ -1857,9 +1856,8 @@ def _louvain_local_moves(
         moved_pass = False
         order = rng.permutation(n_nodes).tolist()
         for u in order:
-            u_psms = node_psms_list[u]
             u_peps = node_peps_list[u]
-            if u_psms > cap_psm or u_peps > cap_pep:
+            if u_peps > cap_pep:
                 continue
             start = indptr_list[u]
             end = indptr_list[u + 1]
@@ -1869,7 +1867,6 @@ def _louvain_local_moves(
             c_old = comm[u]
             d_u = deg_list[u]
             sigma_tot[c_old] -= d_u
-            comm_psms[c_old] -= u_psms
             comm_peps[c_old] -= u_peps
 
             k_in: dict[int, float] = {}
@@ -1883,10 +1880,7 @@ def _louvain_local_moves(
             for cand in sorted(k_in):
                 if cand == c_old:
                     continue
-                if (
-                    comm_psms[cand] + u_psms > cap_psm
-                    or comm_peps[cand] + u_peps > cap_pep
-                ):
+                if comm_peps[cand] + u_peps > cap_pep:
                     continue
                 gain = k_in[cand] - d_u * sigma_tot[cand] * inv_2m
                 if gain > best_gain + _MODULARITY_TOL:
@@ -1895,7 +1889,6 @@ def _louvain_local_moves(
 
             comm[u] = best_comm
             sigma_tot[best_comm] += d_u
-            comm_psms[best_comm] += u_psms
             comm_peps[best_comm] += u_peps
             if best_comm != c_old:
                 moved_pass = True
@@ -1911,8 +1904,6 @@ def _louvain_partition_component(
     eu: np.ndarray,
     ev: np.ndarray,
     ew: np.ndarray,
-    node_psms: np.ndarray,
-    cap_psm: int,
     cap_pep: int,
     rng: np.random.Generator,
 ) -> np.ndarray:
@@ -1920,7 +1911,6 @@ def _louvain_partition_component(
     cur_eu = eu.astype(np.int32, copy=False)
     cur_ev = ev.astype(np.int32, copy=False)
     cur_ew = ew.astype(np.float64, copy=False)
-    cur_psms = node_psms.astype(np.int64, copy=False)
     cur_peps = np.ones(n_nodes, dtype=np.int64)
 
     deg = np.zeros(n_nodes, dtype=np.float64)
@@ -1945,9 +1935,7 @@ def _louvain_partition_component(
             csr_w,
             deg,
             inv_2m,
-            cur_psms,
             cur_peps,
-            cap_psm,
             cap_pep,
             rng,
         )
@@ -1961,17 +1949,14 @@ def _louvain_partition_component(
         if n_new == cur_n:
             break
 
-        new_psms = np.zeros(n_new, dtype=np.int64)
         new_peps = np.zeros(n_new, dtype=np.int64)
         new_deg = np.zeros(n_new, dtype=np.float64)
-        np.add.at(new_psms, new_comm, cur_psms)
         np.add.at(new_peps, new_comm, cur_peps)
         np.add.at(new_deg, new_comm, deg)
 
         cur_eu, cur_ev, cur_ew = _coarsen_edges(
             cur_eu, cur_ev, cur_ew, new_comm
         )
-        cur_psms = new_psms
         cur_peps = new_peps
         deg = new_deg
         cur_n = n_new
@@ -1981,16 +1966,13 @@ def _louvain_partition_component(
 
 def _partition_oversized_components(
     graph: SimilarityGraph,
-    weights: np.ndarray,
     comp_ids: np.ndarray,
     comp_peps: np.ndarray,
-    comp_psms: np.ndarray,
-    cap_psm: int,
     cap_pep: int,
     seed: int,
 ) -> tuple[np.ndarray, int]:
-    """Partition all multi-peptide components exceeding cluster caps."""
-    is_over = (comp_peps > 1) & ((comp_psms > cap_psm) | (comp_peps > cap_pep))
+    """Partition all multi-peptide components exceeding ``cap_pep``."""
+    is_over = (comp_peps > 1) & (comp_peps > cap_pep)
     over_comps = np.flatnonzero(is_over)
     if len(over_comps) == 0:
         return comp_ids.copy(), 0
@@ -2037,8 +2019,6 @@ def _partition_oversized_components(
             local_eu,
             local_ev,
             local_ew,
-            weights[comp_nodes],
-            cap_psm,
             cap_pep,
             rng,
         )
@@ -2059,21 +2039,23 @@ def cluster_peptides(
 ) -> ClusterResult:
     """Cluster peptides via Strategy 6 CC + size-bounded Louvain.
 
-    Keeps every connected component within the effective PSM and peptide
-    caps intact, and partitions only oversized multi-peptide components
-    with multi-level weighted Louvain.
+    Keeps every connected component within the effective peptide cap
+    intact, and partitions only oversized multi-peptide components with
+    multi-level weighted Louvain.
 
     Parameters
     ----------
     graph : SimilarityGraph
         Undirected weighted peptide similarity graph.
     psm_weights : np.ndarray
-        ``int64[N]`` non-negative PSM counts per canonical peptide.
+        ``int64[N]`` non-negative PSM counts per canonical peptide
+        (recorded for raw component diagnostics only).
     targets : SplitTargets
-        Target PSM counts for ``(train, val, test)``.
+        Target canonical peptide counts for ``(train, val, test)``.
     max_cluster_fraction : float, default=0.005
-        Maximum cluster fraction in ``(0.0, 1.0]``. ``1.0`` enables
-        Pure Connected Components mode (no Louvain partitioning).
+        Maximum cluster peptide fraction in ``(0.0, 1.0]``. ``1.0``
+        enables Pure Connected Components mode (no Louvain
+        partitioning).
     seed : int, default=42
         Non-negative random seed for ``PCG64`` node-order shuffling.
 
@@ -2108,7 +2090,6 @@ def cluster_peptides(
             raw_max_component_peptides=0,
             raw_max_component_psms=0,
             oversized_components_partitioned=0,
-            effective_max_cluster_psms=0,
             effective_max_cluster_peptides=0,
         )
 
@@ -2121,8 +2102,6 @@ def cluster_peptides(
     raw_max_peps = int(np.max(comp_peps))
     raw_max_psms = int(np.max(comp_psms))
 
-    total_pep_psms = int(weights.sum())
-    n_psm = max(int(targets.total), total_pep_psms)
     if max_cluster_fraction == 1.0:
         return ClusterResult(
             cluster_ids=comp_ids,
@@ -2130,55 +2109,45 @@ def cluster_peptides(
             raw_max_component_peptides=raw_max_peps,
             raw_max_component_psms=raw_max_psms,
             oversized_components_partitioned=0,
-            effective_max_cluster_psms=n_psm,
             effective_max_cluster_peptides=num_nodes,
         )
 
     s_min = min(active_targets)
-    cap_psm = min(
+    cap_pep = min(
         max(2, int(targets.train)),
         max(
             2,
             min(_SMALL_CAP_FLOOR, s_min),
-            math.floor(max_cluster_fraction * n_psm),
+            math.floor(max_cluster_fraction * num_nodes),
         ),
-    )
-    cap_pep = max(
-        2,
-        min(_SMALL_CAP_FLOOR, num_nodes // 4),
-        math.floor(max_cluster_fraction * num_nodes),
     )
 
     cluster_ids, oversized_count = _partition_oversized_components(
         graph,
-        weights,
         comp_ids,
         comp_peps,
-        comp_psms,
-        cap_psm,
         cap_pep,
         seed,
     )
 
-    # Small-holdout feasibility guard: tighten PSM cap if oversized
-    # clusters leave fewer than val + test PSMs in eligible clusters.
+    # Small-holdout feasibility guard: tighten peptide cap if oversized
+    # clusters leave fewer than val + test peptides in eligible
+    # clusters.
     holdout_target = int(targets.val) + int(targets.test)
     if s_min >= 2 and holdout_target > 0:
         num_clusters = int(cluster_ids.max()) + 1
-        c_psms = np.zeros(num_clusters, dtype=np.int64)
-        np.add.at(c_psms, cluster_ids, weights)
-        eligible_psms = int(c_psms[c_psms <= s_min].sum())
-        if eligible_psms < holdout_target:
-            tight_cap = min(cap_psm, max(2, s_min // 2))
-            if tight_cap < cap_psm:
-                cap_psm = tight_cap
+        c_peps = np.bincount(cluster_ids, minlength=num_clusters).astype(
+            np.int64
+        )
+        eligible_peps = int(c_peps[c_peps <= s_min].sum())
+        if eligible_peps < holdout_target:
+            tight_cap = min(cap_pep, max(2, s_min // 2))
+            if tight_cap < cap_pep:
+                cap_pep = tight_cap
                 cluster_ids, oversized_count = _partition_oversized_components(
                     graph,
-                    weights,
                     comp_ids,
                     comp_peps,
-                    comp_psms,
-                    cap_psm,
                     cap_pep,
                     seed,
                 )
@@ -2189,14 +2158,43 @@ def cluster_peptides(
         raw_max_component_peptides=raw_max_peps,
         raw_max_component_psms=raw_max_psms,
         oversized_components_partitioned=oversized_count,
-        effective_max_cluster_psms=cap_psm,
         effective_max_cluster_peptides=cap_pep,
     )
 
 
+def _assign_unannotated_splits(
+    num_unannotated: int,
+    targets: SplitTargets,
+    seed: int,
+) -> np.ndarray:
+    """Distribute unannotated MS2s proportionally across active splits."""
+    if num_unannotated == 0:
+        return np.empty(0, dtype=np.int8)
+    t_arr = targets.as_tuple
+    active_splits = targets.active_splits
+    total = targets.total
+    quotients = [(num_unannotated * t_arr[s]) // total for s in active_splits]
+    remainders = [(num_unannotated * t_arr[s]) % total for s in active_splits]
+    leftover = num_unannotated - sum(quotients)
+    if leftover > 0:
+        order = sorted(
+            range(len(active_splits)),
+            key=lambda i: (-remainders[i], active_splits[i]),
+        )
+        for idx in order[:leftover]:
+            quotients[idx] += 1
+    out = np.empty(num_unannotated, dtype=np.int8)
+    cursor = 0
+    for s, count in zip(active_splits, quotients, strict=True):
+        if count > 0:
+            out[cursor : cursor + count] = s
+            cursor += count
+    rng = np.random.default_rng([seed, 1])
+    return rng.permutation(out)
+
+
 def assign_clusters_to_splits(
     cluster_result: ClusterResult,
-    psm_weights: np.ndarray,
     targets: SplitTargets,
     *,
     num_unannotated: int = 0,
@@ -2204,23 +2202,25 @@ def assign_clusters_to_splits(
 ) -> SplitAssignment:
     """Assign peptide clusters and unannotated MS2s to splits.
 
-    Places oversized atomic clusters exceeding every non-train target
-    first, shuffles all remaining units uniformly by ``seed`` for
-    unbiased capacity-aware placement, and runs a bounded L1 polish pass
-    to minimize target deviation.
+    Places oversized atomic peptide clusters exceeding every non-train
+    target first, shuffles all remaining clusters uniformly by ``seed``
+    for unbiased capacity-aware placement by unique canonical peptide
+    count, and runs a bounded L1 polish pass to minimize target
+    deviation. Unannotated MS2 spectra are distributed proportionally
+    across active splits without altering peptide assignments.
 
     Parameters
     ----------
     cluster_result : ClusterResult
         Clustering result with contiguous ``cluster_ids``.
-    psm_weights : np.ndarray
-        ``int64[N]`` non-negative PSM counts per canonical peptide.
     targets : SplitTargets
-        Exact integer PSM targets for ``(train, val, test)``.
+        Exact integer canonical peptide targets for
+        ``(train, val, test)``.
     num_unannotated : int, default=0
-        Number of unannotated MS2 spectra placed as weight-1 units.
+        Number of unannotated MS2 spectra distributed proportionally
+        across active splits.
     seed : int, default=42
-        Non-negative random seed for uniform unit ordering.
+        Non-negative random seed for uniform cluster ordering.
 
     Returns
     -------
@@ -2233,7 +2233,6 @@ def assign_clusters_to_splits(
         cluster_ids.dtype, np.integer
     ):
         raise ValueError("cluster_result.cluster_ids must be a 1-D int array")
-    weights = _validate_weights(psm_weights, len(cluster_ids))
     if isinstance(num_unannotated, bool) or num_unannotated < 0:
         raise ValueError(
             f"num_unannotated must be >= 0, got {num_unannotated!r}"
@@ -2242,41 +2241,31 @@ def assign_clusters_to_splits(
     t_arr = list(targets.as_tuple)
     if any(t < 0 for t in t_arr) or targets.total <= 0:
         raise ValueError("targets must be non-negative with positive total")
-    total_units_weight = int(weights.sum()) + num_unannotated
-    if total_units_weight != targets.total:
+    num_peptides = len(cluster_ids)
+    if num_peptides != targets.total:
         raise ValueError(
-            f"Total PSM weight ({total_units_weight}) does not match "
+            f"Total peptide count ({num_peptides}) does not match "
             f"targets.total ({targets.total})"
         )
 
     active_splits = targets.active_splits
-    if len(cluster_ids) > 0:
-        if int(cluster_ids.min()) < 0:
-            raise ValueError("cluster_ids must be non-negative")
-        num_pep_clusters = int(cluster_ids.max()) + 1
-        pep_cluster_weights = np.zeros(num_pep_clusters, dtype=np.int64)
-        np.add.at(pep_cluster_weights, cluster_ids, weights)
-    else:
-        num_pep_clusters = 0
-        pep_cluster_weights = np.empty(0, dtype=np.int64)
-
-    num_units = num_pep_clusters + num_unannotated
-    unit_weights = np.ones(num_units, dtype=np.int64)
-    if num_pep_clusters > 0:
-        unit_weights[:num_pep_clusters] = pep_cluster_weights
+    if int(cluster_ids.min()) < 0:
+        raise ValueError("cluster_ids must be non-negative")
+    num_units = int(cluster_ids.max()) + 1
+    unit_weights = np.bincount(cluster_ids, minlength=num_units).astype(
+        np.int64
+    )
 
     unit_split = np.zeros(num_units, dtype=np.int8)
     cur = [0, 0, 0]
     non_train_targets = [t_arr[s] for s in active_splits if s != 0]
     max_non_train = max(non_train_targets, default=0)
 
-    oversized_mask = np.zeros(num_units, dtype=bool)
     oversized_ids: list[int] = []
     remaining_ids: list[int] = []
     if non_train_targets:
         for uid, w in enumerate(unit_weights.tolist()):
             if w > max_non_train:
-                oversized_mask[uid] = True
                 oversized_ids.append(uid)
             else:
                 remaining_ids.append(uid)
@@ -2347,12 +2336,10 @@ def assign_clusters_to_splits(
                     break
                 max_err = max(abs(cur[s] - t_arr[s]) for s in active_splits)
 
-    peptide_splits = (
-        unit_split[cluster_ids].astype(np.int8)
-        if len(cluster_ids) > 0
-        else np.empty(0, dtype=np.int8)
+    peptide_splits = unit_split[cluster_ids].astype(np.int8)
+    unannotated_splits = _assign_unannotated_splits(
+        num_unannotated, targets, seed
     )
-    unannotated_splits = unit_split[num_pep_clusters:].astype(np.int8)
     return SplitAssignment(
         peptide_splits=peptide_splits,
         unannotated_splits=unannotated_splits,
@@ -2572,12 +2559,13 @@ def compute_split_report(
         splits_dict[name] = SplitMetrics(
             name=name,
             output_file=out_file,
-            target_psms=target_s,
+            target_peptides=target_s,
+            unique_canonical_peptides=unique_canon_s,
+            actual_peptide_pct=_pct(unique_canon_s, num_nodes),
+            peptide_delta=unique_canon_s - target_s,
+            unique_raw_annotations=unique_raw_s,
             actual_psms=actual_s,
             actual_psm_pct=_pct(actual_s, total_psms),
-            psm_delta=actual_s - target_s,
-            unique_canonical_peptides=unique_canon_s,
-            unique_raw_annotations=unique_raw_s,
             clusters_assigned=clusters_s,
             ms1_spectra_written=ms1_s,
             total_spectra_written=actual_s + ms1_s,
@@ -2637,7 +2625,6 @@ def compute_split_report(
         min_substring_length=config.min_substring_length,
         max_cluster_fraction=config.max_cluster_fraction,
         seed=config.seed,
-        effective_max_cluster_psms=cr.effective_max_cluster_psms,
         effective_max_cluster_peptides=cr.effective_max_cluster_peptides,
         total_ms2_psms=total_psms,
         annotated_ms2_psms=annotated_psms,
@@ -2674,7 +2661,8 @@ def compute_split_report(
 def format_split_report(report: SplitReport) -> str:
     """Format a ``SplitReport`` as human- and machine-readable text.
 
-    Includes ``Key: value`` summary lines (``Train PSMs:``,
+    Includes ``Key: value`` summary lines (``Train peptides:``,
+    ``Validation peptides:``, ``Test peptides:``, ``Train PSMs:``,
     ``Validation PSMs:``, ``Test PSMs:``, ``Cross-split edit edges:``)
     suitable for parsing in workflow completion summaries.
 
@@ -2693,14 +2681,20 @@ def format_split_report(report: SplitReport) -> str:
     test = report.splits["test"]
 
     lines: list[str] = [
-        "PSM Dataset Split Report",
-        "========================",
-        f"Train PSMs: {train.actual_psms} ({train.actual_psm_pct:.2f}%, "
-        f"target={train.target_psms}, delta={train.psm_delta:+d})",
-        f"Validation PSMs: {val.actual_psms} ({val.actual_psm_pct:.2f}%, "
-        f"target={val.target_psms}, delta={val.psm_delta:+d})",
-        f"Test PSMs: {test.actual_psms} ({test.actual_psm_pct:.2f}%, "
-        f"target={test.target_psms}, delta={test.psm_delta:+d})",
+        "Peptide Dataset Split Report",
+        "============================",
+        f"Train peptides: {train.unique_canonical_peptides} "
+        f"({train.actual_peptide_pct:.2f}%, "
+        f"target={train.target_peptides}, delta={train.peptide_delta:+d})",
+        f"Validation peptides: {val.unique_canonical_peptides} "
+        f"({val.actual_peptide_pct:.2f}%, "
+        f"target={val.target_peptides}, delta={val.peptide_delta:+d})",
+        f"Test peptides: {test.unique_canonical_peptides} "
+        f"({test.actual_peptide_pct:.2f}%, "
+        f"target={test.target_peptides}, delta={test.peptide_delta:+d})",
+        f"Train PSMs: {train.actual_psms} ({train.actual_psm_pct:.2f}%)",
+        f"Validation PSMs: {val.actual_psms} ({val.actual_psm_pct:.2f}%)",
+        f"Test PSMs: {test.actual_psms} ({test.actual_psm_pct:.2f}%)",
         f"Canonical peptide overlap: {report.canonical_peptide_overlap}",
         f"Cross-split edit edges: {report.edit_edges_cross_split} / "
         f"{report.edit_edges} ({report.edit_edges_cross_split_pct:.2f}%)",
@@ -2727,7 +2721,6 @@ def format_split_report(report: SplitReport) -> str:
             f"Min substring length: {report.min_substring_length}",
             f"Max cluster fraction: {report.max_cluster_fraction}",
             f"Seed: {report.seed}",
-            f"Effective max cluster PSMs: {report.effective_max_cluster_psms}",
             "Effective max cluster peptides: "
             f"{report.effective_max_cluster_peptides}",
             "",
@@ -2769,7 +2762,7 @@ def format_split_report(report: SplitReport) -> str:
         out_label = (
             m.output_file
             if m.output_file is not None
-            else ("skipped (target=0)" if m.target_psms == 0 else "none")
+            else ("skipped (target=0)" if m.target_peptides == 0 else "none")
         )
         ls = m.length_stats
         if ls["min"] is None:
@@ -2788,11 +2781,12 @@ def format_split_report(report: SplitReport) -> str:
             [
                 f"[{name}]",
                 f"  Output file: {out_label}",
-                f"  Target PSMs: {m.target_psms}",
-                f"  Actual PSMs: {m.actual_psms} ({m.actual_psm_pct:.2f}%)",
-                f"  PSM delta: {m.psm_delta:+d}",
+                f"  Target peptides: {m.target_peptides}",
                 f"  Unique canonical peptides: {m.unique_canonical_peptides}",
+                f"  Actual peptide share: {m.actual_peptide_pct:.2f}%",
+                f"  Peptide delta: {m.peptide_delta:+d}",
                 f"  Unique raw annotations: {m.unique_raw_annotations}",
+                f"  Actual PSMs: {m.actual_psms} ({m.actual_psm_pct:.2f}%)",
                 f"  Clusters assigned: {m.clusters_assigned}",
                 f"  MS1 spectra written: {m.ms1_spectra_written}",
                 f"  Total spectra written: {m.total_spectra_written}",
@@ -3300,7 +3294,7 @@ def _plan_file_splits(
     canon_counts.clear()
     del sort_order
 
-    targets = resolve_split_targets(cfg, scan_index.total_ms2_psms)
+    targets = resolve_split_targets(cfg, len(sorted_peps))
     graph = build_similarity_graph(
         sorted_peps,
         max_edit_distance=cfg.max_edit_distance,
@@ -3317,7 +3311,6 @@ def _plan_file_splits(
     )
     assignment = assign_clusters_to_splits(
         cluster_res,
-        psm_weights,
         targets,
         num_unannotated=scan_index.unannotated_ms2_psms,
         seed=cfg.seed,
@@ -3662,7 +3655,7 @@ def split_mzpeak_files(
 
     warnings = [
         f"Split '{SPLIT_NAMES[sid]}' had non-zero target "
-        f"({plan.targets.as_tuple[sid]}) but received 0 spectra; "
+        f"({plan.targets.as_tuple[sid]} peptides) but received 0 spectra; "
         "wrote an empty .mzpeak archive."
         for sid in active_splits
         if write_stats[sid].ms2_count == 0
@@ -3773,7 +3766,7 @@ def split_mgf_files(
 
     warnings = [
         f"Split '{SPLIT_NAMES[sid]}' had non-zero target "
-        f"({plan.targets.as_tuple[sid]}) but received 0 spectra; "
+        f"({plan.targets.as_tuple[sid]} peptides) but received 0 spectra; "
         "wrote an empty .mgf file."
         for sid in active_splits
         if written_counts[sid] == 0

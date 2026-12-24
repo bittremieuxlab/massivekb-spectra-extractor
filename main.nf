@@ -59,13 +59,13 @@ def helpMessage() {
 
     Dataset Splitting (optional; disabled by default):
       --split_dataset                  Enable sequence-disjoint train/val/test splitting (default: false)
-      --split_ratios                   Train,val,test ratios, e.g. '80,10,10' (default: null -> 80,10,10)
-      --val_size                       Absolute validation PSM target; pair with --test_size (default: null)
-      --test_size                      Absolute test PSM target; pair with --val_size (default: null)
+      --split_ratios                   Train,val,test canonical peptide ratios, e.g. '80,10,10' (default: null -> 80,10,10)
+      --val_size                       Absolute validation canonical peptide target; pair with --test_size (default: null)
+      --test_size                      Absolute test canonical peptide target; pair with --val_size (default: null)
       --split_max_edit_distance        Max normalized Levenshtein distance in [0, 1) (default: 0.2)
       --split_link_substrings          Link nested missed-cleavage substrings (default: true)
       --split_min_substring_length     Min nested substring length in residues (default: 6)
-      --split_max_cluster_fraction     Max cluster fraction cap in (0, 1] (default: 0.005)
+      --split_max_cluster_fraction     Max cluster peptide fraction cap in (0, 1] (default: 0.005)
       --split_seed                     Random seed for deterministic splitting (default: 42)
 
     Compute & Profiles:
@@ -216,8 +216,11 @@ def logCompletionSummary() {
         if (coverage_report_exists) {
             done_lines << "                  ${outdir_str}/source_coverage_report.txt"
         }
+        if (split_stats['Train peptides'] || split_stats['Validation peptides'] || split_stats['Test peptides']) {
+            done_lines << " Splits         : train=${split_stats['Train peptides'] ?: '0'} | val=${split_stats['Validation peptides'] ?: '0'} | test=${split_stats['Test peptides'] ?: '0'}"
+        }
         if (split_stats['Train PSMs'] || split_stats['Validation PSMs'] || split_stats['Test PSMs']) {
-            done_lines << " Splits         : train=${split_stats['Train PSMs'] ?: '0'} | val=${split_stats['Validation PSMs'] ?: '0'} | test=${split_stats['Test PSMs'] ?: '0'}"
+            done_lines << " Split PSMs     : train=${split_stats['Train PSMs'] ?: '0'} | val=${split_stats['Validation PSMs'] ?: '0'} | test=${split_stats['Test PSMs'] ?: '0'}"
         }
         if (split_sections) {
             def pep_parts = ['train', 'val', 'test'].collect { sname ->

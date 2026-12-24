@@ -104,7 +104,7 @@ process SPLIT_SPECTRA {
     def touch_cmds = active_splits.collect { s -> "touch '${q_prefix}_${s}.${q_fmt}'" }.join('\n    ')
     """
     ${touch_cmds}
-    printf 'PSM Dataset Split Report\\n========================\\nTrain PSMs: 0 (0.00%%, target=0, delta=+0)\\nValidation PSMs: 0 (0.00%%, target=0, delta=+0)\\nTest PSMs: 0 (0.00%%, target=0, delta=+0)\\nCanonical peptide overlap: 0\\nCross-split edit edges: 0 / 0 (0.00%%)\\n' > split_report.txt
+    printf 'Peptide Dataset Split Report\\n============================\\nTrain peptides: 0 (0.00%%, target=0, delta=+0)\\nValidation peptides: 0 (0.00%%, target=0, delta=+0)\\nTest peptides: 0 (0.00%%, target=0, delta=+0)\\nTrain PSMs: 0 (0.00%%)\\nValidation PSMs: 0 (0.00%%)\\nTest PSMs: 0 (0.00%%)\\nCanonical peptide overlap: 0\\nCross-split edit edges: 0 / 0 (0.00%%)\\n' > split_report.txt
     printf '{"config":{"split_mode":"stub"},"splits":{},"leakage":{"canonical_peptide_overlap":0},"warnings":[]}\\n' > split_stats.json
     """
 }

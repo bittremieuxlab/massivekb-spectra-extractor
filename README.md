@@ -88,7 +88,7 @@ nextflow run . \
     --split_dataset \
     --split_ratios 80,10,10
 
-# Two-way split with absolute validation target (omits the _test split file)
+# Two-way split with absolute validation canonical peptide target (omits the _test split file)
 nextflow run . \
     --task_id YOUR_MASSIVE_TASK_ID \
     --val_size 50000 \
@@ -145,14 +145,14 @@ nextflow run . \
 | `--intermediate_compression_level` | `1` | Fast Parquet Zstd level for ephemeral per-batch archives |
 | `--compression_level` | `3` | Parquet Zstd level for the final merged `.mzpeak` archive |
 | `--publish_dir_mode` | `copy` | Nextflow `publishDir` mode (`copy`, `link`, `move`, `symlink`, `rellink`) |
-| `--split_dataset` | `false` | Enable sequence-disjoint train/val/test splitting (`.mzpeak` or `.mgf`; emits `split_report.txt` and `split_stats.json`) |
-| `--split_ratios` | `null` | Relative `train,val,test` ratios (e.g. `'80,10,10'`, `'80/10/10'`, `'0.8,0.1,0.1'`; defaults to `80,10,10` when `--split_dataset` is set) |
-| `--val_size` | `null` | Absolute validation PSM target (pair with `--test_size`; `0` omits the `_val` split file) |
-| `--test_size` | `null` | Absolute test PSM target (pair with `--val_size`; `0` omits the `_test` split file) |
+| `--split_dataset` | `false` | Enable sequence-disjoint train/val/test splitting by unique canonical peptides (`.mzpeak` or `.mgf`; emits `split_report.txt` and `split_stats.json`) |
+| `--split_ratios` | `null` | Relative `train,val,test` canonical peptide ratios (e.g. `'80,10,10'`, `'80/10/10'`, `'0.8,0.1,0.1'`; defaults to `80,10,10` when `--split_dataset` is set) |
+| `--val_size` | `null` | Absolute validation unique canonical peptide target (pair with `--test_size`; `0` omits the `_val` split file) |
+| `--test_size` | `null` | Absolute test unique canonical peptide target (pair with `--val_size`; `0` omits the `_test` split file) |
 | `--split_max_edit_distance` | `0.2` | Maximum normalized Levenshtein edit distance to link peptides (`0` disables edit edges) |
 | `--split_link_substrings` | `true` | Link exact nested missed-cleavage substrings across peptides |
 | `--split_min_substring_length` | `6` | Minimum shorter-peptide length for nested substring edges |
-| `--split_max_cluster_fraction` | `0.005` | Maximum cluster weight fraction cap before Louvain partitioning (`1.0` uses pure connected components) |
+| `--split_max_cluster_fraction` | `0.005` | Maximum cluster peptide fraction cap before Louvain partitioning (`1.0` uses pure connected components) |
 | `--split_seed` | `42` | Random seed for deterministic splitting |
 
 See [`nextflow_schema.json`](nextflow_schema.json) or run `nextflow run . --help` for the complete parameter list (custom TSV columns, rootless FTP / PRIDE mirrors, resource limits, and container profiles).

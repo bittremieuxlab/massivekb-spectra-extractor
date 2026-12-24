@@ -236,29 +236,29 @@
     "dataset_splitting_options": {
       "title": "Dataset splitting options",
       "type": "object",
-      "description": "Optionally partition extracted mzPeak or MGF PSMs into sequence-disjoint, similarity-aware train/val/test files.",
+      "description": "Optionally partition extracted mzPeak or MGF spectra into sequence-disjoint, similarity-aware train/val/test files sized by unique canonical peptide counts.",
       "properties": {
         "split_dataset": {
           "type": "boolean",
           "default": false,
-          "description": "Enable sequence-disjoint train/val/test splitting (uses --split_ratios or defaults to 80,10,10)."
+          "description": "Enable sequence-disjoint train/val/test splitting by unique canonical peptides (uses --split_ratios or defaults to 80,10,10)."
         },
         "split_ratios": {
           "type": ["string", "null"],
           "default": null,
-          "description": "Relative train,val,test ratios (e.g. '80,10,10', '80/10/10', or '0.8,0.1,0.1'); mutually exclusive with --val_size/--test_size."
+          "description": "Relative train,val,test canonical peptide ratios (e.g. '80,10,10', '80/10/10', or '0.8,0.1,0.1'); mutually exclusive with --val_size/--test_size."
         },
         "val_size": {
           "type": ["integer", "null"],
           "default": null,
           "minimum": 0,
-          "description": "Absolute validation PSM target (must be paired with --test_size; 0 skips val output)."
+          "description": "Absolute validation unique canonical peptide target (must be paired with --test_size; 0 skips val output)."
         },
         "test_size": {
           "type": ["integer", "null"],
           "default": null,
           "minimum": 0,
-          "description": "Absolute test PSM target (must be paired with --val_size; 0 skips test output)."
+          "description": "Absolute test unique canonical peptide target (must be paired with --val_size; 0 skips test output)."
         },
         "split_max_edit_distance": {
           "type": "number",
@@ -283,7 +283,7 @@
           "default": 0.005,
           "exclusiveMinimum": 0,
           "maximum": 1,
-          "description": "Maximum cluster weight fraction cap before Louvain partitioning (1.0 disables partitioning)."
+          "description": "Maximum cluster peptide fraction cap before Louvain partitioning (1.0 disables partitioning)."
         },
         "split_seed": {
           "type": "integer",

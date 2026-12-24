@@ -716,7 +716,7 @@ def test_cluster_peptides_connected_components_and_louvain() -> None:
     assert result.raw_max_component_peptides == 30
     assert result.raw_max_component_psms == 30
     assert result.oversized_components_partitioned == 1
-    assert result.effective_max_cluster_psms == 20
+    assert not hasattr(result, "effective_max_cluster_psms")
     assert result.effective_max_cluster_peptides == 20
 
     # Contiguous cluster IDs 0..C-1.
@@ -768,14 +768,13 @@ def test_cluster_peptides_small_dataset_and_small_holdout_caps() -> None:
         max_cluster_fraction=0.005,
         seed=42,
     )
-    assert r_small.effective_max_cluster_psms >= 2
     assert r_small.effective_max_cluster_peptides >= 2
     assert r_small.oversized_components_partitioned == 0
     for i in range(5):
         assert r_small.cluster_ids[2 * i] == r_small.cluster_ids[2 * i + 1]
 
     # (b) High-percolation dataset (N=500, giant component of 490 nodes)
-    # with small absolute holdouts val=25, test=25.
+    # with small absolute holdouts val=25, test=25 peptides.
     gc_edges: list[tuple[int, int, int, float]] = [
         (i, i + 1, EDGE_SUBSTRING, SUBSTRING_EDGE_WEIGHT) for i in range(489)
     ]
@@ -797,14 +796,13 @@ def test_cluster_peptides_small_dataset_and_small_holdout_caps() -> None:
         max_cluster_fraction=0.005,
         seed=42,
     )
-    c_psms = np.zeros(int(r_perc.cluster_ids.max()) + 1, dtype=np.int64)
-    np.add.at(c_psms, r_perc.cluster_ids, w_perc)
-    assert int(c_psms[c_psms <= 25].sum()) >= 50
-    a_perc = assign_clusters_to_splits(r_perc, w_perc, t_perc, seed=42)
-    assert abs(int(w_perc[a_perc.peptide_splits == 1].sum()) - 25) <= 5
-    assert abs(int(w_perc[a_perc.peptide_splits == 2].sum()) - 25) <= 5
+    c_peps = np.bincount(r_perc.cluster_ids).astype(np.int64)
+    assert int(c_peps[c_peps <= 25].sum()) >= 50
+    a_perc = assign_clusters_to_splits(r_perc, t_perc, seed=42)
+    assert abs(int(np.count_nonzero(a_perc.peptide_splits == 1)) - 25) <= 5
+    assert abs(int(np.count_nonzero(a_perc.peptide_splits == 2)) - 25) <= 5
 
-    # Also verify feasibility guard tightens cap when initial cap > s_min.
+    # Verify feasibility guard tightens peptide cap when cap > s_min.
     r_guard = cluster_peptides(
         g_perc,
         w_perc,
@@ -812,21 +810,19 @@ def test_cluster_peptides_small_dataset_and_small_holdout_caps() -> None:
         max_cluster_fraction=0.10,
         seed=42,
     )
-    assert r_guard.effective_max_cluster_psms == 12
-    cg_psms = np.zeros(int(r_guard.cluster_ids.max()) + 1, dtype=np.int64)
-    np.add.at(cg_psms, r_guard.cluster_ids, w_perc)
-    assert int(cg_psms[cg_psms <= 25].sum()) >= 50
-    a_guard = assign_clusters_to_splits(r_guard, w_perc, t_perc, seed=42)
-    assert int(w_perc[a_guard.peptide_splits == 1].sum()) == 25
-    assert int(w_perc[a_guard.peptide_splits == 2].sum()) == 25
+    assert r_guard.effective_max_cluster_peptides == 12
+    cg_peps = np.bincount(r_guard.cluster_ids).astype(np.int64)
+    assert int(cg_peps[cg_peps <= 25].sum()) >= 50
+    a_guard = assign_clusters_to_splits(r_guard, t_perc, seed=42)
+    assert int(np.count_nonzero(a_guard.peptide_splits == 1)) == 25
+    assert int(np.count_nonzero(a_guard.peptide_splits == 2)) == 25
 
-    # (c) Single atomic peptide with psm_weight=500 when targets=(900,50,50).
-    # Node 0 has weight 500 and is connected to node 1; nodes 1..500 have
-    # weight 1 each (total PSMs = 1000).
+    # (c) Heavy-PSM peptide connected to a 1-PSM neighbor stays intact
+    # because clustering is bounded by peptide count, not PSM count.
     w_atom = np.ones(501, dtype=np.int64)
     w_atom[0] = 500
     g_atom = _make_graph(501, [(0, 1, EDGE_EDIT, EDIT_EDGE_WEIGHT)])
-    t_atom = SplitTargets(train=900, val=50, test=50)
+    t_atom = SplitTargets(train=401, val=50, test=50)
     r_atom = cluster_peptides(
         g_atom,
         w_atom,
@@ -834,113 +830,110 @@ def test_cluster_peptides_small_dataset_and_small_holdout_caps() -> None:
         max_cluster_fraction=0.005,
         seed=42,
     )
-    # Node 0 stays isolated (never merges with node 1).
-    assert r_atom.cluster_ids[0] != r_atom.cluster_ids[1]
-    a_atom = assign_clusters_to_splits(r_atom, w_atom, t_atom, seed=42)
-    assert int(a_atom.peptide_splits[0]) == 0
-    assert int(w_atom[a_atom.peptide_splits == 1].sum()) == 50
-    assert int(w_atom[a_atom.peptide_splits == 2].sum()) == 50
-    assert int(w_atom[a_atom.peptide_splits == 0].sum()) == 900
+    assert r_atom.cluster_ids[0] == r_atom.cluster_ids[1]
+    assert r_atom.raw_max_component_psms == 501
+    a_atom = assign_clusters_to_splits(r_atom, t_atom, seed=42)
+    assert a_atom.peptide_splits[0] == a_atom.peptide_splits[1]
+    assert int(np.count_nonzero(a_atom.peptide_splits == 1)) == 50
+    assert int(np.count_nonzero(a_atom.peptide_splits == 2)) == 50
+    assert int(np.count_nonzero(a_atom.peptide_splits == 0)) == 401
 
 
 def test_assign_clusters_unbiased_exact_targets_and_determinism() -> None:
     rng = np.random.default_rng(2026)
-    num_clusters = 2000
-    cluster_ids = np.arange(num_clusters, dtype=np.int32)
-    psm_weights = rng.integers(1, 21, size=num_clusters, dtype=np.int64)
-    lengths = rng.integers(6, 31, size=num_clusters, dtype=np.int32)
-    total_psms = int(psm_weights.sum())
+    num_peptides = 2000
+    # Mix of cluster sizes (1..5 peptides) totaling 2000 peptides.
+    cluster_id_list: list[int] = []
+    cid = 0
+    while len(cluster_id_list) < num_peptides:
+        sz = min(int(rng.integers(1, 6)), num_peptides - len(cluster_id_list))
+        cluster_id_list.extend([cid] * sz)
+        cid += 1
+    cluster_ids = np.asarray(cluster_id_list, dtype=np.int32)
+    lengths = rng.integers(6, 31, size=num_peptides, dtype=np.int32)
+    c_sizes = np.bincount(cluster_ids)
 
     cr = ClusterResult(
         cluster_ids=cluster_ids,
-        raw_connected_components=num_clusters,
-        raw_max_component_peptides=1,
-        raw_max_component_psms=int(np.max(psm_weights)),
+        raw_connected_components=cid,
+        raw_max_component_peptides=int(c_sizes.max()),
+        raw_max_component_psms=int(c_sizes.max()) * 3,
         oversized_components_partitioned=0,
-        effective_max_cluster_psms=int(np.max(psm_weights)),
         effective_max_cluster_peptides=10,
     )
 
-    # 80/10/10 relative split hits targets within <= 2 PSMs.
+    # 80/10/10 relative split hits peptide targets within <= 2 peptides.
     t_rel = resolve_split_targets(
-        SplitConfig.from_args(split_ratios="80,10,10"), total_psms
+        SplitConfig.from_args(split_ratios="80,10,10"), num_peptides
     )
-    a1 = assign_clusters_to_splits(cr, psm_weights, t_rel, seed=42)
+    a1 = assign_clusters_to_splits(cr, t_rel, seed=42)
     assert isinstance(a1, SplitAssignment)
     assert a1.peptide_splits.dtype == np.int8
     assert a1.unannotated_splits.shape == (0,)
     for s, target in enumerate(t_rel.as_tuple):
-        actual = int(psm_weights[a1.peptide_splits == s].sum())
+        actual = int(np.count_nonzero(a1.peptide_splits == s))
         assert abs(actual - target) <= 2
 
     # Determinism for identical seed; variation across different seeds.
-    a2 = assign_clusters_to_splits(cr, psm_weights, t_rel, seed=42)
-    a3 = assign_clusters_to_splits(cr, psm_weights, t_rel, seed=99)
+    a2 = assign_clusters_to_splits(cr, t_rel, seed=42)
+    a3 = assign_clusters_to_splits(cr, t_rel, seed=99)
     assert np.array_equal(a1.peptide_splits, a2.peptide_splits)
     assert not np.array_equal(a1.peptide_splits, a3.peptide_splits)
 
     # No largest-first bias across cluster sizes or peptide lengths.
-    mean_sizes = [
-        float(psm_weights[a1.peptide_splits == s].mean()) for s in range(3)
+    mean_csizes = [
+        float(c_sizes[np.unique(cluster_ids[a1.peptide_splits == s])].mean())
+        for s in range(3)
     ]
     mean_lens = [
         float(lengths[a1.peptide_splits == s].mean()) for s in range(3)
     ]
-    assert max(mean_sizes) - min(mean_sizes) < 1.5
+    assert max(mean_csizes) - min(mean_csizes) < 0.5
     assert max(mean_lens) - min(mean_lens) < 2.0
 
-    # Absolute val=150, test=150 hits targets within <= 2 PSMs.
+    # Absolute val=150, test=150 hits targets within <= 2 peptides.
     t_abs = resolve_split_targets(
-        SplitConfig.from_args(val_size=150, test_size=150), total_psms
+        SplitConfig.from_args(val_size=150, test_size=150), num_peptides
     )
-    a_abs = assign_clusters_to_splits(cr, psm_weights, t_abs, seed=42)
+    a_abs = assign_clusters_to_splits(cr, t_abs, seed=42)
     for s, target in enumerate(t_abs.as_tuple):
-        actual = int(psm_weights[a_abs.peptide_splits == s].sum())
+        actual = int(np.count_nonzero(a_abs.peptide_splits == s))
         assert abs(actual - target) <= 2
 
-    # 90/10/0 assigns exactly 0 PSMs to test.
+    # 90/10/0 assigns exactly 0 peptides to test.
     t_two = resolve_split_targets(
-        SplitConfig.from_args(split_ratios="90,10,0"), total_psms
+        SplitConfig.from_args(split_ratios="90,10,0"), num_peptides
     )
-    a_two = assign_clusters_to_splits(cr, psm_weights, t_two, seed=42)
-    assert int(psm_weights[a_two.peptide_splits == 2].sum()) == 0
+    a_two = assign_clusters_to_splits(cr, t_two, seed=42)
     assert int(np.count_nonzero(a_two.peptide_splits == 2)) == 0
 
-    # Unannotated items are all distributed across active splits.
+    # Unannotated items are distributed proportionally across active
+    # splits without altering peptide assignments or targets.
     num_unann = 20
-    t_unann = resolve_split_targets(
-        SplitConfig.from_args(split_ratios="80,10,10"),
-        total_psms + num_unann,
-    )
     a_unann = assign_clusters_to_splits(
         cr,
-        psm_weights,
-        t_unann,
+        t_rel,
         num_unannotated=num_unann,
         seed=42,
     )
+    assert np.array_equal(a_unann.peptide_splits, a1.peptide_splits)
     assert a_unann.unannotated_splits.shape == (num_unann,)
     assert a_unann.unannotated_splits.dtype == np.int8
     assert set(a_unann.unannotated_splits.tolist()) <= {0, 1, 2}
-    for s, target in enumerate(t_unann.as_tuple):
-        actual = int(psm_weights[a_unann.peptide_splits == s].sum()) + int(
-            np.count_nonzero(a_unann.unannotated_splits == s)
-        )
-        assert abs(actual - target) <= 2
+    assert int(np.count_nonzero(a_unann.unannotated_splits == 0)) == 16
+    assert int(np.count_nonzero(a_unann.unannotated_splits == 1)) == 2
+    assert int(np.count_nonzero(a_unann.unannotated_splits == 2)) == 2
 
     # Inactive split never receives unannotated items.
-    t_two_u = resolve_split_targets(
-        SplitConfig.from_args(split_ratios="90,10,0"),
-        total_psms + num_unann,
-    )
     a_two_u = assign_clusters_to_splits(
         cr,
-        psm_weights,
-        t_two_u,
+        t_two,
         num_unannotated=num_unann,
         seed=42,
     )
     assert int(np.count_nonzero(a_two_u.unannotated_splits == 2)) == 0
+    assert int(np.count_nonzero(a_two_u.unannotated_splits == 0)) == 18
+    assert int(np.count_nonzero(a_two_u.unannotated_splits == 1)) == 2
 
 
 def test_split_report_and_formatter_json_clean() -> None:
@@ -962,14 +955,13 @@ def test_split_report_and_formatter_json_clean() -> None:
     graph = _make_graph(6, edges)
     psm_weights = np.asarray([10, 8, 6, 5, 4, 7], dtype=np.int64)
     lengths = np.asarray([8, 10, 12, 9, 15, 11], dtype=np.int32)
-    targets = SplitTargets(train=25, val=10, test=7)
+    targets = SplitTargets(train=3, val=2, test=1)
     cr = ClusterResult(
         cluster_ids=np.asarray([0, 0, 1, 2, 3, 4], dtype=np.int32),
         raw_connected_components=1,
         raw_max_component_peptides=6,
         raw_max_component_psms=40,
         oversized_components_partitioned=1,
-        effective_max_cluster_psms=20,
         effective_max_cluster_peptides=4,
     )
     assignment = SplitAssignment(
@@ -1042,6 +1034,14 @@ def test_split_report_and_formatter_json_clean() -> None:
         report.holdout_leakage["test"]["peptides_with_train_substring_partner"]
         == 1
     )
+    assert report.splits["train"].target_peptides == 3
+    assert report.splits["train"].unique_canonical_peptides == 3
+    assert report.splits["train"].peptide_delta == 0
+    assert report.splits["train"].actual_peptide_pct == pytest.approx(50.0)
+    assert report.splits["val"].target_peptides == 2
+    assert report.splits["val"].unique_canonical_peptides == 2
+    assert report.splits["test"].target_peptides == 1
+    assert report.splits["test"].unique_canonical_peptides == 1
     assert report.splits["train"].actual_psms == 25
     assert report.splits["val"].actual_psms == 10
     assert report.splits["test"].actual_psms == 7
@@ -1056,8 +1056,15 @@ def test_split_report_and_formatter_json_clean() -> None:
     assert decoded["graph"]["edit_edges"] == 3
     assert decoded["graph"]["substring_only_edges"] == 1
     assert decoded["warnings"] == ["synthetic warning"]
+    assert decoded["splits"]["train"]["target_peptides"] == 3
+    assert decoded["splits"]["val"]["target_peptides"] == 2
+    assert decoded["splits"]["test"]["target_peptides"] == 1
+    assert "max_cluster_psms" not in decoded["config"]
 
     text = format_split_report(report)
+    assert "Train peptides: 3 " in text
+    assert "Validation peptides: 2 " in text
+    assert "Test peptides: 1 " in text
     assert "Train PSMs: 25 " in text
     assert "Validation PSMs: 10 " in text
     assert "Test PSMs: 7 " in text
@@ -1067,7 +1074,7 @@ def test_split_report_and_formatter_json_clean() -> None:
     assert "synthetic warning" in text
 
     # 2-way split with optional defaults renders skipped (target=0).
-    t_two = SplitTargets(train=30, val=10, test=0)
+    t_two = SplitTargets(train=4, val=2, test=0)
     a_two = SplitAssignment(
         peptide_splits=np.asarray([0, 0, 0, 1, 1, 0], dtype=np.int8),
         unannotated_splits=np.empty(0, dtype=np.int8),
@@ -1281,23 +1288,30 @@ def test_split_mgf_files_two_way_and_errors(tmp_path: Path) -> None:
     assert rep_two.splits["train"].actual_psms == 3
     assert rep_two.splits["val"].actual_psms == 2
 
-    # Single indivisible peptide with non-zero val yields empty val.
+    # Single indivisible connected cluster across 2 peptides with val=1
+    # leaves one active split empty and emits a warning.
     indiv = _write_simple_mgf(
         tmp_path / "indiv.mgf",
-        [("a1", "AAAAAAAA", "2+"), ("a2", "AAAAAAAA", "2+")],
+        [("a1", "AAAAAAAA", "2+"), ("a2", "AAAAAAAC", "2+")],
     )
     out_empty_split = tmp_path / "empty_split"
     rep_warn = split_mgf_files(
         [indiv],
         out_empty_split,
         "onepep",
-        config=SplitConfig.from_args(val_size=1, test_size=0, seed=1),
+        config=SplitConfig.from_args(
+            val_size=1,
+            test_size=0,
+            max_cluster_fraction=1.0,
+            seed=1,
+        ),
     )
     assert (out_empty_split / "onepep_val.mgf").is_file()
     assert (out_empty_split / "onepep_val.mgf").stat().st_size == 0
     assert any("empty .mgf file" in w for w in rep_warn.warnings)
 
-    # Error cases: empty inputs, blank prefix, zero annotated spectra.
+    # Error cases: empty inputs, blank prefix, zero annotated spectra,
+    # and val+test >= unique peptides even when PSMs exceed it.
     with pytest.raises(ValueError, match="input_paths"):
         split_mgf_files([], tmp_path / "e1", "p")
     with pytest.raises(ValueError, match="output_prefix"):
@@ -1305,3 +1319,76 @@ def test_split_mgf_files_two_way_and_errors(tmp_path: Path) -> None:
     unann = _write_simple_mgf(tmp_path / "unann.mgf", [("u1", None, "2+")])
     with pytest.raises(ValueError, match="zero annotated"):
         split_mgf_files([unann], tmp_path / "e3", "p")
+    multi_psm_same_pep = _write_simple_mgf(
+        tmp_path / "two_peps_ten_psms.mgf",
+        [(f"p1_{i}", "AAAAAAAA", "2+") for i in range(5)]
+        + [(f"p2_{i}", "CCCCCCCC", "2+") for i in range(5)],
+    )
+    with pytest.raises(ValueError, match="total_peptides"):
+        split_mgf_files(
+            [multi_psm_same_pep],
+            tmp_path / "e4",
+            "p",
+            config=SplitConfig.from_args(val_size=2, test_size=0),
+        )
+
+
+def test_split_mgf_targets_count_unique_canonical_peptides_not_psms(
+    tmp_path: Path,
+) -> None:
+    # 10 distant canonical peptides, each with multiple PSMs (skewed:
+    # 5 PSMs for first 3 peptides, 3 PSMs for remaining 7 -> 36 total).
+    peps = [
+        "AAAAAAAA",
+        "CCCCCCCC",
+        "DDDDDDDD",
+        "EEEEEEEE",
+        "FFFFFFFF",
+        "GGGGGGGG",
+        "HHHHHHHH",
+        "KKKKKKKK",
+        "MMMMMMMM",
+        "PPPPPPPP",
+    ]
+    entries: list[tuple[str, str | None, str | None]] = [
+        (f"{pep}_{j}", pep, "2+" if j % 2 == 0 else "3+")
+        for idx, pep in enumerate(peps)
+        for j in range(5 if idx < 3 else 3)
+    ]
+    mgf_path = _write_simple_mgf(tmp_path / "multi_psm.mgf", entries)
+
+    # Absolute mode: val=2, test=2 peptides -> train=6 peptides.
+    out_abs = tmp_path / "abs"
+    rep_abs = split_mgf_files(
+        [mgf_path],
+        out_abs,
+        "abs",
+        config=SplitConfig.from_args(val_size=2, test_size=2, seed=42),
+    )
+    assert rep_abs.unique_canonical_peptides == 10
+    assert rep_abs.total_ms2_psms == 36
+    assert rep_abs.splits["train"].target_peptides == 6
+    assert rep_abs.splits["train"].unique_canonical_peptides == 6
+    assert rep_abs.splits["val"].target_peptides == 2
+    assert rep_abs.splits["val"].unique_canonical_peptides == 2
+    assert rep_abs.splits["test"].target_peptides == 2
+    assert rep_abs.splits["test"].unique_canonical_peptides == 2
+    assert (
+        rep_abs.splits["train"].actual_psms
+        + rep_abs.splits["val"].actual_psms
+        + rep_abs.splits["test"].actual_psms
+        == 36
+    )
+
+    # Ratio mode (60/20/20 on 10 peptides -> 6/2/2 peptides despite
+    # skewed PSM weights).
+    out_rel = tmp_path / "rel"
+    rep_rel = split_mgf_files(
+        [mgf_path],
+        out_rel,
+        "rel",
+        config=SplitConfig.from_args(split_ratios="60,20,20", seed=42),
+    )
+    assert rep_rel.splits["train"].unique_canonical_peptides == 6
+    assert rep_rel.splits["val"].unique_canonical_peptides == 2
+    assert rep_rel.splits["test"].unique_canonical_peptides == 2

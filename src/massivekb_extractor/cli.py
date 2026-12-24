@@ -1138,21 +1138,27 @@ def _build_split_spectra_parser() -> argparse.ArgumentParser:
         "--split-ratios",
         default=None,
         help=(
-            "Train,val,test ratios, e.g. '80,10,10' or '0.8,0.1,0.1' "
-            "(default: 80,10,10)"
+            "Train,val,test canonical peptide ratios, e.g. '80,10,10' or "
+            "'0.8,0.1,0.1' (default: 80,10,10)"
         ),
     )
     parser.add_argument(
         "--val-size",
         type=int,
         default=None,
-        help="Absolute validation split size in PSMs (pairs with --test-size)",
+        help=(
+            "Absolute validation split size in unique canonical peptides "
+            "(pairs with --test-size)"
+        ),
     )
     parser.add_argument(
         "--test-size",
         type=int,
         default=None,
-        help="Absolute test split size in PSMs (pairs with --val-size)",
+        help=(
+            "Absolute test split size in unique canonical peptides "
+            "(pairs with --val-size)"
+        ),
     )
     parser.add_argument(
         "--max-edit-distance",
@@ -1179,7 +1185,9 @@ def _build_split_spectra_parser() -> argparse.ArgumentParser:
         "--max-cluster-fraction",
         type=float,
         default=0.005,
-        help="Maximum cluster weight fraction cap in (0, 1] (default: 0.005)",
+        help=(
+            "Maximum cluster peptide fraction cap in (0, 1] (default: 0.005)"
+        ),
     )
     parser.add_argument(
         "--seed",

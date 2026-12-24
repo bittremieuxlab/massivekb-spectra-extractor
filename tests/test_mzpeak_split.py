@@ -255,6 +255,9 @@ def test_split_mzpeak_ms2_only_strict_disjointness_and_integrity(
     stats_doc = json.loads(stats_path.read_text(encoding="utf-8"))
     assert stats_doc == report_1.to_dict()
     report_txt = report_path.read_text(encoding="utf-8")
+    assert "Train peptides:" in report_txt
+    assert "Validation peptides:" in report_txt
+    assert "Test peptides:" in report_txt
     assert "Train PSMs:" in report_txt
     assert "Validation PSMs:" in report_txt
     assert "Test PSMs:" in report_txt
@@ -769,9 +772,12 @@ def test_split_mzpeak_two_way_and_zero_annotated_error(
     with pytest.raises(ValueError, match="zero annotated"):
         split_mzpeak_files([unann], tmp_path / "out_unann", "u")
 
-    # Tiny indivisible 2-peptide set: targets=(10, 5, 5) forces test=0
-    # despite non-zero target -> valid empty _test.mzpeak + warning.
+    # Indivisible 2-cluster / 3-peptide set (2 connected 1-edit peptides
+    # + 1 distant peptide, max_cluster_fraction=1.0) with val=1, test=1:
+    # 2 clusters cannot populate 3 splits -> valid empty _test.mzpeak +
+    # warning.
     tiny = tmp_path / "tiny.mzpeak"
+    tiny_peps = ["ACDEFGHKMP", "ACDEFGHKMR", "VWYRSTGHAC"]
     tiny_recs = [
         make_test_record(
             spectrum_index=i,
@@ -781,11 +787,11 @@ def test_split_mzpeak_two_way_and_zero_annotated_error(
             scan_number=i + 1,
             ms_level=2,
             rt_sec=10.0 + i,
-            precursor_mz=500.0,
+            precursor_mz=500.0 + i,
             precursor_charge=2,
-            annotation=peps[0] if i < 10 else peps[1],
+            annotation=tiny_peps[i % 3],
         )
-        for i in range(20)
+        for i in range(6)
     ]
     write_mzpeak_file(
         tiny_recs, tiny, source_file=_make_sf("tiny.mzML"), run_name="tiny"
@@ -795,9 +801,12 @@ def test_split_mzpeak_two_way_and_zero_annotated_error(
         [tiny],
         out_tiny,
         "tiny",
-        config=SplitConfig.from_args(val_size=5, test_size=5),
+        config=SplitConfig.from_args(
+            val_size=1, test_size=1, max_cluster_fraction=1.0
+        ),
         report_path=out_tiny / "split_report.txt",
     )
+    assert rep_tiny.splits["test"].unique_canonical_peptides == 0
     assert rep_tiny.splits["test"].actual_psms == 0
     assert rep_tiny.splits["test"].source_files_count == 0
     assert rep_tiny.warnings

@@ -692,8 +692,17 @@ def test_nextflow_uncapped_proforma_and_split_with_asymmetric_ms1(
         (r2_out / "split_stats.json").read_text(encoding="utf-8")
     )
     assert split_stats["leakage"]["canonical_peptide_overlap"] == 0
-    assert split_stats["splits"]["train"]["actual_psms"] == 6
-    assert split_stats["splits"]["val"]["actual_psms"] == 2
+    assert split_stats["splits"]["train"]["target_peptides"] == 5
+    assert split_stats["splits"]["train"]["unique_canonical_peptides"] == 5
+    assert split_stats["splits"]["val"]["target_peptides"] == 2
+    assert split_stats["splits"]["val"]["unique_canonical_peptides"] == 2
+    assert split_stats["splits"]["test"]["target_peptides"] == 0
+    assert split_stats["splits"]["test"]["unique_canonical_peptides"] == 0
+    assert (
+        split_stats["splits"]["train"]["actual_psms"]
+        + split_stats["splits"]["val"]["actual_psms"]
+        == 8
+    )
     assert split_stats["splits"]["test"]["actual_psms"] == 0
 
     for sname in ("train", "val"):
