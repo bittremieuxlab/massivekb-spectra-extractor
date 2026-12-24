@@ -4,10 +4,14 @@ from __future__ import annotations
 
 import base64
 import gzip
+import hashlib
+import json
 import struct
+import zipfile
 import zlib
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 
@@ -75,6 +79,48 @@ def make_test_record(
         mz_array=np.asarray(mz_vals, dtype=np.float64),
         intensity_array=np.asarray(int_vals, dtype=np.float32),
     )
+
+
+def verify_mzpeak_archive(
+    path: Path,
+) -> tuple[dict[str, Any], zipfile.ZipFile]:
+    """Verify mzPeak ZIP_STORED layout, members, and SHA-512 digests."""
+    zf = zipfile.ZipFile(path, "r")
+    names = zf.namelist()
+    assert "mzpeak_index.json" in names
+    for info in zf.infolist():
+        assert info.compress_type == zipfile.ZIP_STORED
+
+    index_data: dict[str, Any] = json.loads(
+        zf.read("mzpeak_index.json").decode("utf-8")
+    )
+    listed_names = {entry["name"] for entry in index_data["files"]}
+    assert listed_names == set(names) - {"mzpeak_index.json"}
+    for entry in index_data["files"]:
+        raw = zf.read(entry["name"])
+        assert entry["checksum"] == hashlib.sha512(raw).hexdigest()
+        assert len(entry["checksum"]) == 128
+    return index_data, zf
+
+
+def read_dp_params(source: Path | dict[str, Any]) -> dict[str, object]:
+    """Collect data_processing_method_list parameters by name."""
+    if isinstance(source, Path):
+        with zipfile.ZipFile(source, "r") as zf:
+            index_doc: dict[str, Any] = json.loads(
+                zf.read("mzpeak_index.json").decode("utf-8")
+            )
+    else:
+        index_doc = source
+
+    params: dict[str, object] = {}
+    for dp in index_doc["metadata"].get("data_processing_method_list", []):
+        for method in dp.get("methods", []):
+            for param in method.get("parameters", []):
+                name = param.get("name")
+                if name is not None and "value" in param:
+                    params[name] = param["value"]
+    return params
 
 
 @dataclass(frozen=True)

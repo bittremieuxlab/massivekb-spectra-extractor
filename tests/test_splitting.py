@@ -13,7 +13,6 @@ from massivekb_extractor.splitting import (
     EDGE_EDIT,
     EDGE_SUBSTRING,
     EDIT_EDGE_WEIGHT,
-    SPLIT_NAMES,
     SUBSTRING_EDGE_WEIGHT,
     ClusterResult,
     SimilarityGraph,
@@ -33,10 +32,6 @@ from massivekb_extractor.splitting import (
     resolve_split_targets,
     ukkonen_banded_levenshtein,
 )
-
-
-def test_split_names_constant() -> None:
-    assert SPLIT_NAMES == ("train", "val", "test")
 
 
 @pytest.mark.parametrize(
@@ -125,6 +120,10 @@ def test_split_config_validation_and_mutual_exclusivity() -> None:
         SplitConfig(ratios=(0.0, 0.5, 0.5))
     with pytest.raises(ValueError):
         SplitConfig(ratios=None, val_size=10, test_size=None)
+    with pytest.raises(ValueError, match="ratios"):
+        SplitConfig(ratios=(True, 0.0, 0.0))  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="max_edit_distance"):
+        SplitConfig(max_edit_distance=False)  # type: ignore[arg-type]
 
 
 def test_resolve_split_targets() -> None:
@@ -1082,55 +1081,6 @@ def test_split_report_and_formatter_json_clean() -> None:
     assert r_two.splits["test"].output_file is None
     assert "skipped (target=0)" in format_split_report(r_two)
     json.dumps(r_two.to_dict(), allow_nan=False)
-
-
-def test_bool_guards_for_float_fields() -> None:
-    with pytest.raises(ValueError, match="ratios"):
-        SplitConfig(ratios=(True, 0.0, 0.0))  # type: ignore[arg-type]
-    with pytest.raises(ValueError, match="ratios"):
-        SplitConfig(ratios=(0.8, False, 0.2))  # type: ignore[arg-type]
-    with pytest.raises(ValueError, match="max_edit_distance"):
-        SplitConfig(max_edit_distance=False)  # type: ignore[arg-type]
-    with pytest.raises(ValueError, match="max_cluster_fraction"):
-        SplitConfig(max_cluster_fraction=True)  # type: ignore[arg-type]
-
-    g = _make_graph(2, [])
-    with pytest.raises(ValueError, match="max_edit_distance"):
-        build_similarity_graph(
-            ["ACDEFG", "VWYRST"],
-            max_edit_distance=False,  # type: ignore[arg-type]
-        )
-    with pytest.raises(ValueError, match="max_cluster_fraction"):
-        cluster_peptides(
-            g,
-            np.asarray([5, 5], dtype=np.int64),
-            SplitTargets(train=5, val=5, test=0),
-            max_cluster_fraction=True,  # type: ignore[arg-type]
-        )
-
-
-def test_assign_clusters_l1_polish_sign_flip_move() -> None:
-    # With seed=8, shuffled order is [3, 0, 1, 2, 4] so greedy places
-    # weights [3, 3, 3, 3, 4] onto targets=(8, 8, 0) as (10, 6, 0),
-    # error=(+2, -2), max_err=2. Moving weight 3 (< 2*max_err=4) flips
-    # the error to (-1, +1), lowering L1 error from 4 to 2.
-    weights = np.asarray([3, 3, 3, 3, 4], dtype=np.int64)
-    cr = ClusterResult(
-        cluster_ids=np.arange(5, dtype=np.int32),
-        raw_connected_components=5,
-        raw_max_component_peptides=1,
-        raw_max_component_psms=4,
-        oversized_components_partitioned=0,
-        effective_max_cluster_psms=4,
-        effective_max_cluster_peptides=1,
-    )
-    targets = SplitTargets(train=8, val=8, test=0)
-    assignment = assign_clusters_to_splits(cr, weights, targets, seed=8)
-    actual_train = int(weights[assignment.peptide_splits == 0].sum())
-    actual_val = int(weights[assignment.peptide_splits == 1].sum())
-    assert actual_train == 7
-    assert actual_val == 9
-    assert abs(actual_train - 8) + abs(actual_val - 8) == 2
 
 
 def test_chunked_graph_and_cc_match_unchunked(

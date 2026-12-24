@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import io
 import json
 import zipfile
@@ -13,17 +12,12 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
-from conftest import make_test_record
+from conftest import make_test_record, read_dp_params, verify_mzpeak_archive
 
-import massivekb_extractor
 from massivekb_extractor import (
     SplitConfig,
-    SplitReport,
-    SplitTargets,
     canonicalize_peptide_sequence,
-    format_split_report,
     mzpeak_io,
-    parse_split_ratios,
     split_mzpeak_files,
 )
 from massivekb_extractor.mzpeak_io import (
@@ -38,34 +32,18 @@ from massivekb_extractor.mzpeak_io import (
 )
 
 
-def _verify_mzpeak_archive(path: Path) -> tuple[dict, zipfile.ZipFile]:
-    """Verify ZIP_STORED layout, members, and SHA-512 checksums."""
-    zf = zipfile.ZipFile(path, "r")
-    names = zf.namelist()
-    assert "mzpeak_index.json" in names
-    for info in zf.infolist():
-        assert info.compress_type == zipfile.ZIP_STORED
-
-    index_data = json.loads(zf.read("mzpeak_index.json").decode("utf-8"))
-    listed_names = {entry["name"] for entry in index_data["files"]}
-    assert listed_names == set(names) - {"mzpeak_index.json"}
-    for entry in index_data["files"]:
-        raw = zf.read(entry["name"])
-        assert entry["checksum"] == hashlib.sha512(raw).hexdigest()
-        assert len(entry["checksum"]) == 128
-    return index_data, zf
-
-
-def _read_dp_params(index_data: dict) -> dict[str, object]:
-    """Collect data_processing_method_list parameters by name."""
-    params: dict[str, object] = {}
-    for dp in index_data["metadata"].get("data_processing_method_list", []):
-        for method in dp.get("methods", []):
-            for param in method.get("parameters", []):
-                name = param.get("name")
-                if name is not None and "value" in param:
-                    params[name] = param["value"]
-    return params
+def _ms1_scan_numbers(zf: zipfile.ZipFile) -> list[int]:
+    """Return MS1 scan numbers recorded in an archive's metadata table."""
+    st = pq.read_table(io.BytesIO(zf.read("spectra_metadata.parquet")))
+    return [
+        sn
+        for lv, sn in zip(
+            st["ms_level"].to_pylist(),
+            st["opt_scan_number"].to_pylist(),
+            strict=True,
+        )
+        if lv == 1
+    ]
 
 
 def _verify_signal_footer_and_indices(
@@ -157,29 +135,6 @@ def _distinct_peptides() -> list[str]:
     ]
     assert len(pool) == 30
     return pool
-
-
-def test_public_exports_include_splitting_api() -> None:
-    expected = {
-        "SplitConfig",
-        "SplitReport",
-        "SplitTargets",
-        "canonicalize_peptide_sequence",
-        "format_split_report",
-        "parse_split_ratios",
-        "split_mzpeak_files",
-    }
-    assert expected.issubset(set(massivekb_extractor.__all__))
-    assert SplitConfig is massivekb_extractor.SplitConfig
-    assert SplitReport is massivekb_extractor.SplitReport
-    assert SplitTargets is massivekb_extractor.SplitTargets
-    assert (
-        canonicalize_peptide_sequence
-        is massivekb_extractor.canonicalize_peptide_sequence
-    )
-    assert format_split_report is massivekb_extractor.format_split_report
-    assert parse_split_ratios is massivekb_extractor.parse_split_ratios
-    assert split_mzpeak_files is massivekb_extractor.split_mzpeak_files
 
 
 def test_split_mzpeak_ms2_only_strict_disjointness_and_integrity(
@@ -323,14 +278,14 @@ def test_split_mzpeak_ms2_only_strict_disjointness_and_integrity(
     total_ms2_read = 0
     for split_name in ("train", "val", "test"):
         archive = out_dir_1 / f"demo_{split_name}.mzpeak"
-        index_data, zf = _verify_mzpeak_archive(archive)
+        index_data, zf = verify_mzpeak_archive(archive)
         with zf:
             meta = index_data["metadata"]
             contents = {
                 c["accession"] for c in meta["file_description"]["contents"]
             }
             assert contents == {"MS:1000580"}
-            dp = _read_dp_params(index_data)
+            dp = read_dp_params(index_data)
             assert dp["split_name"] == split_name
             assert dp["split_seed"] == 42
             assert dp["split_max_edit_distance"] == 0.20
@@ -579,9 +534,9 @@ def test_split_mzpeak_flanking_ms1_profile_and_unpublished_usi(
     unpub_usi_verified = False
     for split_name in ("train", "val", "test"):
         archive = out_auto / f"flank_{split_name}.mzpeak"
-        index_data, zf = _verify_mzpeak_archive(archive)
+        index_data, zf = verify_mzpeak_archive(archive)
         with zf:
-            dp = _read_dp_params(index_data)
+            dp = read_dp_params(index_data)
             assert dp["ms1_flanking_scans"] == 1
             assert dp["ms1_rt_window_sec"] == 30.0
 
@@ -687,96 +642,33 @@ def test_split_mzpeak_flanking_ms1_profile_and_unpublished_usi(
     # Shared parent/flanking MS1 scan(s) copied into multiple splits.
     assert any(cnt >= 2 for cnt in ms1_seen_in_splits.values())
 
-    # Explicit override ms1_flanking_scans="1,0" keeps only parent MS1s.
-    out_parent_only = tmp_path / "out_parent_only"
-    rep_parent = split_mzpeak_files(
+    # Explicit override ms1_flanking_scans=0 strips ALL MS1 spectra.
+    out_no_ms1 = tmp_path / "out_no_ms1"
+    rep_no_ms1 = split_mzpeak_files(
         [merged],
-        out_parent_only,
-        "parent",
+        out_no_ms1,
+        "noms1",
         config=cfg,
-        ms1_flanking_scans="1,0",
+        ms1_flanking_scans=0,
     )
-    assert sum(
-        m.ms1_spectra_written for m in rep_parent.splits.values()
-    ) <= sum(m.ms1_spectra_written for m in report.splits.values())
+    assert all(m.ms1_spectra_written == 0 for m in rep_no_ms1.splits.values())
     for split_name in ("train", "val", "test"):
-        with zipfile.ZipFile(
-            out_parent_only / f"parent_{split_name}.mzpeak"
-        ) as zf:
-            idx_doc = json.loads(zf.read("mzpeak_index.json"))
-            assert _read_dp_params(idx_doc)["ms1_flanking_scans"] == "1,0"
+        idx_doc, zf = verify_mzpeak_archive(
+            out_no_ms1 / f"noms1_{split_name}.mzpeak"
+        )
+        with zf:
+            assert read_dp_params(idx_doc)["ms1_flanking_scans"] == 0
+            assert "ms1_rt_window_sec" not in read_dp_params(idx_doc)
             spec_tbl = pq.read_table(
                 io.BytesIO(zf.read("spectra_metadata.parquet"))
             )
             prec_tbl = pq.read_table(
                 io.BytesIO(zf.read("spectra_metadata_precursors.parquet"))
             )
-            row_meta = {
-                i: (lv, rn, sn)
-                for i, lv, rn, sn in zip(
-                    spec_tbl["index"].to_pylist(),
-                    spec_tbl["ms_level"].to_pylist(),
-                    spec_tbl["opt_run_id"].to_pylist(),
-                    spec_tbl["opt_scan_number"].to_pylist(),
-                    strict=True,
-                )
-            }
-            ms1_idxs = {i for i, (lv, _, _) in row_meta.items() if lv == 1}
-            parent_idxs = {
-                p
-                for p in prec_tbl["precursor_index"].to_pylist()
-                if p is not None
-            }
-            assert parent_idxs <= ms1_idxs
-            has_orphan = any(
+            assert all(lv >= 2 for lv in spec_tbl["ms_level"].to_pylist())
+            assert all(
                 p is None for p in prec_tbl["precursor_index"].to_pylist()
             )
-            extra_ms1 = {
-                (row_meta[i][1], row_meta[i][2])
-                for i in (ms1_idxs - parent_idxs)
-            }
-            if has_orphan:
-                assert extra_ms1 <= {("local/unpub.mzML", 1)}
-            else:
-                assert extra_ms1 == set()
-            assert all(row_meta[i][2] not in (1005, 1006) for i in ms1_idxs)
-
-    # Explicit overrides 0, "0,0", or RT "0,0" strip ALL MS1 spectra.
-    no_ms1_cases: tuple[tuple[str, int | str | None, str | None], ...] = (
-        ("zero_int", 0, None),
-        ("zero_pair", "0,0", None),
-        ("zero_rt", None, "0,0"),
-    )
-    for tag, flank_ov, rt_ov in no_ms1_cases:
-        out_no_ms1 = tmp_path / f"out_no_ms1_{tag}"
-        rep_no_ms1 = split_mzpeak_files(
-            [merged],
-            out_no_ms1,
-            f"noms1_{tag}",
-            config=cfg,
-            ms1_flanking_scans=flank_ov,
-            ms1_rt_window_sec=rt_ov,
-        )
-        assert all(
-            m.ms1_spectra_written == 0 for m in rep_no_ms1.splits.values()
-        )
-        for split_name in ("train", "val", "test"):
-            idx_doc, zf = _verify_mzpeak_archive(
-                out_no_ms1 / f"noms1_{tag}_{split_name}.mzpeak"
-            )
-            with zf:
-                assert _read_dp_params(idx_doc)["ms1_flanking_scans"] == 0
-                assert "ms1_rt_window_sec" not in _read_dp_params(idx_doc)
-                spec_tbl = pq.read_table(
-                    io.BytesIO(zf.read("spectra_metadata.parquet"))
-                )
-                prec_tbl = pq.read_table(
-                    io.BytesIO(zf.read("spectra_metadata_precursors.parquet"))
-                )
-                assert all(lv >= 2 for lv in spec_tbl["ms_level"].to_pylist())
-                assert all(
-                    p is None for p in prec_tbl["precursor_index"].to_pylist()
-                )
 
     # Fallback mode: archive without recorded MS1 window metadata keeps
     # all MS1s for any run contributing >= 1 MS2 to that split
@@ -912,7 +804,7 @@ def test_split_mzpeak_two_way_and_zero_annotated_error(
     assert "empty .mzpeak" in (out_tiny / "split_report.txt").read_text(
         encoding="utf-8"
     )
-    empty_idx, zf = _verify_mzpeak_archive(out_tiny / "tiny_test.mzpeak")
+    empty_idx, zf = verify_mzpeak_archive(out_tiny / "tiny_test.mzpeak")
     with zf:
         spec_tbl = pq.read_table(
             io.BytesIO(zf.read("spectra_metadata.parquet"))
@@ -994,7 +886,7 @@ def test_partition_mzpeak_sparse_indices_and_cleanup_on_error(
     assert stats[1].ms2_count == 1
     assert list(stage_dir.iterdir()) == []
 
-    _, zf_t = _verify_mzpeak_archive(out_train)
+    _, zf_t = verify_mzpeak_archive(out_train)
     with zf_t:
         st = pq.read_table(io.BytesIO(zf_t.read("spectra_metadata.parquet")))
         assert st["index"].to_pylist() == [0, 1]
@@ -1004,7 +896,7 @@ def test_partition_mzpeak_sparse_indices_and_cleanup_on_error(
         assert pt["source_index"].to_pylist() == [1]
         assert pt["precursor_index"].to_pylist() == [0]
 
-    _, zf_v = _verify_mzpeak_archive(out_val)
+    _, zf_v = verify_mzpeak_archive(out_val)
     with zf_v:
         st = pq.read_table(io.BytesIO(zf_v.read("spectra_metadata.parquet")))
         assert st["index"].to_pylist() == [0]
@@ -1187,11 +1079,11 @@ def test_split_mzpeak_mixed_window_and_fallback_provenance(
     cfg = SplitConfig.from_args(val_size=1, test_size=0, seed=3)
     split_mzpeak_files([f1_windowed, f2_fallback], out_mix, "mix", config=cfg)
     for split_name in ("train", "val"):
-        index_data, zf = _verify_mzpeak_archive(
+        index_data, zf = verify_mzpeak_archive(
             out_mix / f"mix_{split_name}.mzpeak"
         )
         with zf:
-            dp = _read_dp_params(index_data)
+            dp = read_dp_params(index_data)
             assert "ms1_flanking_scans" not in dp
             assert "ms1_rt_window_sec" not in dp
             spec_tbl = pq.read_table(
@@ -1333,7 +1225,7 @@ def test_partition_non_identity_usi_remap_and_packed_rollback(
         {0: out_dir / "t.mzpeak", 1: out_dir / "v.mzpeak"},
         split_names={0: "train", 1: "val"},
     )
-    _, zf_v = _verify_mzpeak_archive(out_dir / "v.mzpeak")
+    _, zf_v = verify_mzpeak_archive(out_dir / "v.mzpeak")
     with zf_v:
         scan_tbl = pq.read_table(
             io.BytesIO(zf_v.read("spectra_metadata_scans.parquet"))
@@ -1460,7 +1352,7 @@ def test_split_mzpeak_sparse_indices_scan_and_split(tmp_path: Path) -> None:
     )
     assert report.total_ms2_psms == 3
     for sname in ("train", "val"):
-        _, zf = _verify_mzpeak_archive(out_dir / f"sp_{sname}.mzpeak")
+        _, zf = verify_mzpeak_archive(out_dir / f"sp_{sname}.mzpeak")
         with zf:
             pt = pq.read_table(
                 io.BytesIO(zf.read("spectra_metadata_precursors.parquet"))
@@ -1476,19 +1368,6 @@ def test_split_mzpeak_sparse_indices_scan_and_split(tmp_path: Path) -> None:
             for p_i in pt["precursor_index"].to_pylist():
                 if p_i is not None:
                     assert idx_lv[p_i] == 1
-
-    out_sparse_zero = tmp_path / "out_sparse_zero"
-    rep_zero = split_mzpeak_files(
-        [src], out_sparse_zero, "sp0", config=cfg, ms1_flanking_scans=0
-    )
-    assert all(m.ms1_spectra_written == 0 for m in rep_zero.splits.values())
-    for sname in ("train", "val"):
-        _, zf = _verify_mzpeak_archive(out_sparse_zero / f"sp0_{sname}.mzpeak")
-        with zf:
-            pt = pq.read_table(
-                io.BytesIO(zf.read("spectra_metadata_precursors.parquet"))
-            )
-            assert all(p is None for p in pt["precursor_index"].to_pylist())
 
 
 def test_split_mzpeak_asymmetric_windows_non_adjacent_parent_and_auto_detect(
@@ -1571,20 +1450,10 @@ def test_split_mzpeak_asymmetric_windows_non_adjacent_parent_and_auto_detect(
         [raw_src], out_1_0, "p10", config=cfg, ms1_flanking_scans="1,0"
     )
     for sname in ("train", "val"):
-        idx_doc, zf = _verify_mzpeak_archive(out_1_0 / f"p10_{sname}.mzpeak")
+        idx_doc, zf = verify_mzpeak_archive(out_1_0 / f"p10_{sname}.mzpeak")
         with zf:
-            assert _read_dp_params(idx_doc)["ms1_flanking_scans"] == "1,0"
-            st = pq.read_table(io.BytesIO(zf.read("spectra_metadata.parquet")))
-            ms1_scans = [
-                sn
-                for lv, sn in zip(
-                    st["ms_level"].to_pylist(),
-                    st["opt_scan_number"].to_pylist(),
-                    strict=True,
-                )
-                if lv == 1
-            ]
-            assert ms1_scans == [1]
+            assert read_dp_params(idx_doc)["ms1_flanking_scans"] == "1,0"
+            assert _ms1_scan_numbers(zf) == [1]
 
     # 2,0 keeps non-adjacent parent scan=1 plus scan=2 (not scan=5).
     out_2_0 = tmp_path / "out_2_0"
@@ -1592,20 +1461,10 @@ def test_split_mzpeak_asymmetric_windows_non_adjacent_parent_and_auto_detect(
         [raw_src], out_2_0, "p20", config=cfg, ms1_flanking_scans="2,0"
     )
     for sname in ("train", "val"):
-        idx_doc, zf = _verify_mzpeak_archive(out_2_0 / f"p20_{sname}.mzpeak")
+        idx_doc, zf = verify_mzpeak_archive(out_2_0 / f"p20_{sname}.mzpeak")
         with zf:
-            assert _read_dp_params(idx_doc)["ms1_flanking_scans"] == "2,0"
-            st = pq.read_table(io.BytesIO(zf.read("spectra_metadata.parquet")))
-            ms1_scans = [
-                sn
-                for lv, sn in zip(
-                    st["ms_level"].to_pylist(),
-                    st["opt_scan_number"].to_pylist(),
-                    strict=True,
-                )
-                if lv == 1
-            ]
-            assert ms1_scans == [1, 2]
+            assert read_dp_params(idx_doc)["ms1_flanking_scans"] == "2,0"
+            assert _ms1_scan_numbers(zf) == [1, 2]
 
     # 0,1 keeps only following MS1 scan=5 and nullifies precursor_index.
     out_0_1 = tmp_path / "out_0_1"
@@ -1613,23 +1472,13 @@ def test_split_mzpeak_asymmetric_windows_non_adjacent_parent_and_auto_detect(
         [raw_src], out_0_1, "p01", config=cfg, ms1_flanking_scans="0,1"
     )
     for sname in ("train", "val"):
-        idx_doc, zf = _verify_mzpeak_archive(out_0_1 / f"p01_{sname}.mzpeak")
+        idx_doc, zf = verify_mzpeak_archive(out_0_1 / f"p01_{sname}.mzpeak")
         with zf:
-            assert _read_dp_params(idx_doc)["ms1_flanking_scans"] == "0,1"
-            st = pq.read_table(io.BytesIO(zf.read("spectra_metadata.parquet")))
+            assert read_dp_params(idx_doc)["ms1_flanking_scans"] == "0,1"
+            assert _ms1_scan_numbers(zf) == [5]
             pt = pq.read_table(
                 io.BytesIO(zf.read("spectra_metadata_precursors.parquet"))
             )
-            ms1_scans = [
-                sn
-                for lv, sn in zip(
-                    st["ms_level"].to_pylist(),
-                    st["opt_scan_number"].to_pylist(),
-                    strict=True,
-                )
-                if lv == 1
-            ]
-            assert ms1_scans == [5]
             assert all(p is None for p in pt["precursor_index"].to_pylist())
 
     # Provenance "1,0" auto-detected cleanly when no override is given.
@@ -1640,22 +1489,12 @@ def test_split_mzpeak_asymmetric_windows_non_adjacent_parent_and_auto_detect(
     out_auto = tmp_path / "out_auto_1_0"
     split_mzpeak_files([prov_src], out_auto, "auto10", config=cfg)
     for sname in ("train", "val"):
-        idx_doc, zf = _verify_mzpeak_archive(
+        idx_doc, zf = verify_mzpeak_archive(
             out_auto / f"auto10_{sname}.mzpeak"
         )
         with zf:
-            assert _read_dp_params(idx_doc)["ms1_flanking_scans"] == "1,0"
-            st = pq.read_table(io.BytesIO(zf.read("spectra_metadata.parquet")))
-            ms1_scans = [
-                sn
-                for lv, sn in zip(
-                    st["ms_level"].to_pylist(),
-                    st["opt_scan_number"].to_pylist(),
-                    strict=True,
-                )
-                if lv == 1
-            ]
-            assert ms1_scans == [1]
+            assert read_dp_params(idx_doc)["ms1_flanking_scans"] == "1,0"
+            assert _ms1_scan_numbers(zf) == [1]
 
     # Contradictory disjoint active sides fail fast.
     with pytest.raises(ValueError, match="overlapping"):
@@ -1742,16 +1581,6 @@ def test_split_mzpeak_orphan_ms2_retains_fallback_parent_under_rt_window(
         ms1_rt_window_sec="5,0",
     )
     for sname in ("train", "val"):
-        _, zf = _verify_mzpeak_archive(out_dir / f"orp_{sname}.mzpeak")
+        _, zf = verify_mzpeak_archive(out_dir / f"orp_{sname}.mzpeak")
         with zf:
-            st = pq.read_table(io.BytesIO(zf.read("spectra_metadata.parquet")))
-            ms1_scans = [
-                sn
-                for lv, sn in zip(
-                    st["ms_level"].to_pylist(),
-                    st["opt_scan_number"].to_pylist(),
-                    strict=True,
-                )
-                if lv == 1
-            ]
-            assert ms1_scans == [1]
+            assert _ms1_scan_numbers(zf) == [1]

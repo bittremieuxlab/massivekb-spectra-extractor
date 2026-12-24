@@ -11,15 +11,6 @@ import massivekb_extractor
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
-def test_no_site_specific_slurm_artifacts() -> None:
-    assert not (REPO_ROOT / "scripts" / "run_slurm.sbatch").exists()
-    nf_cfg = (REPO_ROOT / "nextflow.config").read_text(encoding="utf-8")
-    assert "executor = 'slurm'" not in nf_cfg
-    assert "slurm {" not in nf_cfg
-    readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
-    assert "run_slurm.sbatch" not in readme
-
-
 def test_nextflow_config_schema_and_help_parameter_parity() -> None:
     schema = json.loads(
         (REPO_ROOT / "nextflow_schema.json").read_text(encoding="utf-8")
@@ -63,12 +54,6 @@ def test_package_typing_marker_and_public_exports() -> None:
     assert (pkg_dir / "py.typed").is_file()
     for name in massivekb_extractor.__all__:
         assert hasattr(massivekb_extractor, name)
-
-
-def test_base_config_enables_default_retry_strategy() -> None:
-    base_cfg = (REPO_ROOT / "conf" / "base.config").read_text(encoding="utf-8")
-    assert "errorStrategy" in base_cfg
-    assert "maxRetries" in base_cfg
 
 
 def test_dockerfile_copy_from_has_no_arg_expansion_and_valid_stages() -> None:

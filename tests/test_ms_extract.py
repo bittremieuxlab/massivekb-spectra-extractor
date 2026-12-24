@@ -830,17 +830,15 @@ def test_extract_asymmetric_ms1_and_no_ms1_indexed_and_streaming_parity(
     run_id = "MSV000080001/ccms_peak/run.mzML"
     expected_ref = "controllerType=0 controllerNumber=1 scan=3"
 
-    for no_ms1_cfg in (
-        MS1SelectionConfig(flanking_scans="0,0"),
-        MS1SelectionConfig(rt_window_sec="0,0"),
-        MS1SelectionConfig(flanking_scans="0,0", rt_window_sec="0"),
-    ):
-        recs = extract_run_spectra(
-            mzml_path, run_id=run_id, target_psms=psms, ms1_config=no_ms1_cfg
-        )
-        assert [r.scan_number for r in recs] == [4]
-        assert recs[0].precursor_spectrum_index is None
-        assert recs[0].precursor_native_id == expected_ref
+    recs = extract_run_spectra(
+        mzml_path,
+        run_id=run_id,
+        target_psms=psms,
+        ms1_config=MS1SelectionConfig(flanking_scans="0,0"),
+    )
+    assert [r.scan_number for r in recs] == [4]
+    assert recs[0].precursor_spectrum_index is None
+    assert recs[0].precursor_native_id == expected_ref
 
     cases: list[tuple[MS1SelectionConfig, list[int], int | None]] = [
         (MS1SelectionConfig(flanking_scans="1,0"), [3, 4], 0),

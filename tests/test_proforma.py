@@ -18,7 +18,7 @@ from massivekb_extractor.proforma import (
 
 def test_unimod_table_matches_pyteomics_resolver() -> None:
     """Every curated UNIMOD entry resolves with matching mass."""
-    resolver = pyteo_proforma.UnimodResolver()
+    resolver = pyteo_proforma.UnimodModification.resolver
     for site, entries in UNIMOD_MODIFICATIONS.items():
         for mass_val, name in entries:
             resolved = resolver.resolve(name=name)

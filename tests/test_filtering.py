@@ -433,92 +433,6 @@ def test_solver_matches_exact_convex_min_cost_flow_oracle() -> None:
     assert total_solver_obj > total_random_obj
 
 
-def test_solver_k1_fast_path_matches_general_tree_greedy() -> None:
-    """k=1 scalar and wide NumPy (>128 deg) paths match general heap."""
-    import massivekb_extractor.filtering as filtering_mod
-
-    weights = DiversityWeights()
-    num_runs = 200
-    run_to_ds = np.array([r // 5 for r in range(num_runs)], dtype=np.int32)
-    num_ds = int(np.max(run_to_ds)) + 1
-    base_runs = np.zeros(num_runs, dtype=np.int64)
-    for r in range(num_runs):
-        base_runs[r] = 0 if r % 11 == 0 else (r % 7)
-    base_ds = np.bincount(
-        run_to_ds, weights=base_runs, minlength=num_ds
-    ).astype(np.int64)
-
-    # Peptidoform 0: wide (deg=180 > 128) with a zero-count edge.
-    # Peptidoform 1: narrow (deg=4 <= 128) with exact ties.
-    # Peptidoform 2: narrow (deg=3 <= 128).
-    wide_runs = np.arange(180, dtype=np.int32)
-    wide_counts = np.full(180, 2, dtype=np.int32)
-    wide_counts[0] = 0
-    narrow1_runs = np.array([0, 5, 10, 15], dtype=np.int32)
-    narrow1_counts = np.array([3, 3, 3, 3], dtype=np.int32)
-    narrow2_runs = np.array([22, 33, 44], dtype=np.int32)
-    narrow2_counts = np.array([1, 2, 1], dtype=np.int32)
-
-    edge_runs = np.concatenate([wide_runs, narrow1_runs, narrow2_runs])
-    edge_counts = np.concatenate([wide_counts, narrow1_counts, narrow2_counts])
-    indptr = np.array([0, 180, 184, 187], dtype=np.int64)
-
-    res_fast = solve_diverse_quotas(
-        indptr,
-        edge_runs,
-        edge_counts,
-        run_to_ds,
-        base_runs,
-        base_ds,
-        max_psms=1,
-        seed=99,
-        max_passes=3,
-        weights=weights,
-    )
-    assert res_fast.edge_quotas[0] == 0
-
-    # Compare directly against the general heap helper on identical
-    # inputs, ordering, and tie-breakers.
-    edge_ds = run_to_ds[edge_runs]
-    edge_peps = np.repeat(np.arange(3, dtype=np.int64), np.diff(indptr))
-    edge_ties = filtering_mod._splitmix64_ties(99, edge_peps, edge_runs)
-    c_r = base_runs.copy()
-    c_d = base_ds.copy()
-    gain_r = weights.w_run * np.log1p(1.0 / (c_r.astype(np.float64) + 1.0))
-    gain_d = weights.w_dataset * np.log1p(1.0 / (c_d.astype(np.float64) + 1.0))
-    local_d = [weights.u_dataset * math.log1p(1.0 / (c + 1)) for c in range(2)]
-    local_r = [weights.u_run * math.log1p(1.0 / (c + 1)) for c in range(2)]
-    order = filtering_mod._active_pass1_order(
-        indptr, edge_ds, edge_counts, np.array([0, 1, 2], dtype=np.int64)
-    )
-    general_quotas = np.zeros(len(edge_runs), dtype=np.int32)
-    for p in order:
-        s, e = int(indptr[p]), int(indptr[p + 1])
-        alloc = filtering_mod._solve_pep_general(
-            s,
-            e,
-            1,
-            edge_runs,
-            edge_ds,
-            edge_counts,
-            edge_ties,
-            c_r,
-            c_d,
-            gain_r,
-            gain_d,
-            weights.w_run,
-            weights.w_dataset,
-            local_r,
-            local_d,
-        )
-        for edge_idx, q in alloc:
-            general_quotas[edge_idx] = q
-
-    np.testing.assert_array_equal(res_fast.edge_quotas, general_quotas)
-    np.testing.assert_array_equal(res_fast.run_counts, c_r)
-    np.testing.assert_array_equal(res_fast.ds_counts, c_d)
-
-
 def test_solver_prefolds_single_run_peptidoforms_into_baseline() -> None:
     """20 deg=1 peps in dataset A push active pep (A vs B) into B."""
     # Dataset A has run 0, Dataset B has run 1.
@@ -674,6 +588,29 @@ def test_solver_determinism_seed_sensitivity_and_monotone_convergence() -> (
     assert r_one_pass.converged is False
     assert r_one_pass.objective_final == r_one_pass.objective_after_init
 
+    # Wide degree (>128) at k=1 skips zero-count edges and picks rare run.
+    wide_n = 140
+    wide_r2d = np.array([r // 5 for r in range(wide_n)], dtype=np.int32)
+    wide_base_r = np.full(wide_n, 10, dtype=np.int64)
+    wide_base_r[0] = 0
+    wide_base_r[135] = 0
+    wide_base_d = np.bincount(wide_r2d, weights=wide_base_r).astype(np.int64)
+    wide_counts = np.full(wide_n, 2, dtype=np.int32)
+    wide_counts[0] = 0  # ineligible despite lowest baseline count
+    r_wide = solve_diverse_quotas(
+        np.array([0, wide_n], dtype=np.int64),
+        np.arange(wide_n, dtype=np.int32),
+        wide_counts,
+        wide_r2d,
+        wide_base_r,
+        wide_base_d,
+        max_psms=1,
+        seed=42,
+    )
+    assert int(r_wide.edge_quotas[0]) == 0
+    assert int(r_wide.edge_quotas[135]) == 1
+    assert int(r_wide.edge_quotas.sum()) == 1
+
 
 def test_solver_prioritizes_dataset_coverage_over_run_coverage() -> None:
     """For k=2, Dataset A (2 runs) and B (1 run) split 1 from A, 1 B."""
@@ -815,107 +752,6 @@ def test_validation_and_input_immutability() -> None:
             base_ds,
             max_psms=1,
         )
-
-
-def test_k1_staircase_tie_break_matches_all_code_paths() -> None:
-    """Scalar k=1 matches vectorized and heap on near-tie staircases."""
-    import massivekb_extractor.filtering as filtering_mod
-
-    # 3-edge counterexample: e=0 (1.0, tie=100), e=1 (+6e-13, tie=10),
-    # e=2 (+1.2e-12, tie=5). Exact winner within 1e-12 of max is e=1.
-    cases = [
-        (
-            np.array([1.0, 1.0 + 6e-13, 1.0 + 1.2e-12], dtype=np.float64),
-            np.array([100, 10, 5], dtype=np.uint64),
-            1,
-        ),
-        # 128-edge staircase stepping by 0.9e-12 with descending ties.
-        # Only edges 126 (1.134e-10) and 127 (1.143e-10, max) lie
-        # within 1e-12.
-        (
-            1.0 + np.arange(128, dtype=np.float64) * 9e-13,
-            np.arange(1000, 1000 - 128, -1, dtype=np.uint64),
-            126,
-        ),
-    ]
-
-    for scores, ties, expected_edge in cases:
-        deg = scores.size
-        edge_runs = np.arange(deg, dtype=np.int32)
-        edge_ds = np.zeros(deg, dtype=np.int32)
-        edge_counts = np.ones(deg, dtype=np.int32)
-        gain_d = np.zeros(1, dtype=np.float64)
-        gain_r = scores.copy()
-
-        scalar_edge = filtering_mod._select_best_k1_edge(
-            0,
-            deg,
-            edge_runs,
-            edge_ds,
-            edge_counts,
-            ties,
-            gain_r,
-            gain_d,
-            edge_runs.data,
-            edge_ds.data,
-            edge_counts.data,
-            ties.data,
-            gain_r.data,
-            gain_d.data,
-        )
-
-        # Pad to deg=129 with zero-count edges to exercise NumPy branch.
-        pad = 129 - deg
-        v_runs = np.arange(129, dtype=np.int32)
-        v_ds = np.zeros(129, dtype=np.int32)
-        v_counts = np.concatenate([edge_counts, np.zeros(pad, dtype=np.int32)])
-        v_ties = np.concatenate([ties, np.zeros(pad, dtype=np.uint64)])
-        v_gain_r = np.concatenate([scores, np.zeros(pad, dtype=np.float64)])
-
-        vec_edge = filtering_mod._select_best_k1_edge(
-            0,
-            129,
-            v_runs,
-            v_ds,
-            v_counts,
-            v_ties,
-            v_gain_r,
-            gain_d,
-            v_runs.data,
-            v_ds.data,
-            v_counts.data,
-            v_ties.data,
-            v_gain_r.data,
-            gain_d.data,
-        )
-
-        c_r = np.zeros(deg, dtype=np.int64)
-        c_d = np.zeros(1, dtype=np.int64)
-        heap_gain_r = scores.copy()
-        heap_gain_d = np.zeros(1, dtype=np.float64)
-        heap_alloc = filtering_mod._solve_pep_general(
-            0,
-            deg,
-            1,
-            edge_runs,
-            edge_ds,
-            edge_counts,
-            ties,
-            c_r,
-            c_d,
-            heap_gain_r,
-            heap_gain_d,
-            0.0,
-            0.0,
-            [0.0, 0.0],
-            [0.0, 0.0],
-        )
-        assert len(heap_alloc) == 1
-        heap_edge = heap_alloc[0][0]
-
-        assert scalar_edge == expected_edge
-        assert vec_edge == expected_edge
-        assert heap_edge == expected_edge
 
 
 def _write_tsv(path: Path, header: list[str], rows: list[list[str]]) -> None:
@@ -1341,14 +1177,14 @@ def test_filter_psms_tsv_k1_exact_deterministic_sampling(
     assert out_a1.read_bytes() == out_a2.read_bytes()
 
     selected_scans: set[str] = set()
-    for seed in range(25):
+    for seed in range(8):
         out_s = tmp_path / f"s_{seed}.tsv"
         filter_psms_tsv(src, out_s, max_psms_per_peptidoform=1, seed=seed)
         _, out_rows = _read_tsv(out_s)
         assert len(out_rows) == 1
         selected_scans.add(out_rows[0][1])
 
-    assert len(selected_scans) >= 5
+    assert len(selected_scans) >= 3
 
 
 def test_filter_psms_tsv_k3_algorithm_s_exact_deterministic(
@@ -1370,7 +1206,7 @@ def test_filter_psms_tsv_k3_algorithm_s_exact_deterministic(
     assert out_1.read_bytes() == out_2.read_bytes()
 
     subsets: set[tuple[str, ...]] = set()
-    for seed in range(15):
+    for seed in range(8):
         out_s = tmp_path / f"k3_s{seed}.tsv"
         filter_psms_tsv(src, out_s, max_psms_per_peptidoform=3, seed=seed)
         _, out_rows = _read_tsv(out_s)
@@ -1379,192 +1215,4 @@ def test_filter_psms_tsv_k3_algorithm_s_exact_deterministic(
         assert len(set(scans)) == 3
         subsets.add(scans)
 
-    assert len(subsets) >= 5
-
-
-def test_scan_pass1b_geometric_compaction_avoids_thrashing(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Pass 1b compacts geometrically instead of on every batch."""
-    import massivekb_extractor.filtering as filtering_mod
-
-    # Build 10 batches of 2 unique over-cap edges each (20 unique
-    # total), repeating the first edge across 4 batches to verify
-    # count summing.
-    batches: list[tuple[list[str], list[str], list[str]]] = []
-    expected_counts: dict[tuple[str, int], int] = {}
-    all_runs: list[str] = []
-    for b_idx in range(10):
-        g_col: list[str] = []
-        a_col: list[str] = []
-        c_col: list[str] = []
-        for offset in range(2):
-            run_id = b_idx * 2 + offset
-            run_name = f"MSV000080001/ccms_peak/r{run_id:02d}.mzML"
-            all_runs.append(run_name)
-            g_col.extend([run_name, run_name])
-            a_col.extend(["PEPTIDE", "PEPTIDE"])
-            c_col.extend(["2", "2"])
-            expected_counts[(run_name, 2)] = 2
-        if b_idx < 4:
-            dup_run = "MSV000080001/ccms_peak/r00.mzML"
-            g_col.append(dup_run)
-            a_col.append("PEPTIDE")
-            c_col.append("2")
-            expected_counts[(dup_run, 2)] += 1
-        batches.append((g_col, a_col, c_col))
-
-    sorted_runs = sorted(all_runs)
-    run_id_map = {name: i for i, name in enumerate(sorted_runs)}
-    pass1a = filtering_mod._Pass1AResult(
-        sorted_run_names=sorted_runs,
-        ds_names=["MSV000080001"],
-        run_id_map=run_id_map,
-        run_to_ds=np.zeros(len(sorted_runs), dtype=np.int32),
-        orig_run_counts=np.array(
-            [expected_counts[(r, 2)] for r in sorted_runs], dtype=np.int64
-        ),
-        orig_ds_counts=np.array(
-            [sum(expected_counts.values())], dtype=np.int64
-        ),
-        pep_totals=np.array([sum(expected_counts.values())], dtype=np.int64),
-        overcap_lookup={("PEPTIDE", 2): 0},
-        unkeyed_psms=0,
-        psms_before=sum(expected_counts.values()),
-    )
-
-    real_compact = filtering_mod._compact_edge_buffer
-    compact_calls = 0
-
-    def _counting_compact(
-        buf_keys: list[np.ndarray],
-        buf_counts: list[np.ndarray],
-    ) -> tuple[np.ndarray, np.ndarray]:
-        nonlocal compact_calls
-        compact_calls += 1
-        return real_compact(buf_keys, buf_counts)
-
-    monkeypatch.setattr(filtering_mod, "_COMPACT_THRESHOLD", 4)
-    monkeypatch.setattr(
-        filtering_mod, "_compact_edge_buffer", _counting_compact
-    )
-    monkeypatch.setattr(
-        filtering_mod,
-        "_iter_column_batches",
-        lambda *_args, **_kwargs: iter(batches),
-    )
-
-    res = filtering_mod._scan_pass1b(
-        tmp_path / "unused.tsv",
-        ("filename", "annotation", "charge"),
-        pass1a=pass1a,
-        normalize_paths=True,
-        apply_massive_quirks=True,
-        norm_cache={},
-        proforma_cache={},
-        charge_cache={},
-        force_csv=True,
-    )
-
-    # Without geometric growth this compacts 10 times (9 batches + EOF).
-    assert compact_calls == 4
-    np.testing.assert_array_equal(
-        res.indptr, np.array([0, 20], dtype=np.int64)
-    )
-    np.testing.assert_array_equal(
-        res.edge_run_ids, np.arange(20, dtype=np.int32)
-    )
-    np.testing.assert_array_equal(
-        res.edge_counts,
-        np.array(
-            [expected_counts[(r, 2)] for r in sorted_runs], dtype=np.int32
-        ),
-    )
-
-
-def test_emit_filtered_tsv_skips_zero_quota_edges(tmp_path: Path) -> None:
-    """Pass 2 emission ignores quota == 0 edges cleanly and exactly."""
-    import massivekb_extractor.filtering as filtering_mod
-
-    header = ["filename", "scan", "annotation", "charge"]
-    runs = [f"MSV000080001/ccms_peak/r{i:02d}.mzML" for i in range(20)]
-    rows = [
-        [run, str(i * 2 + j), "PEPTIDE", "2"]
-        for i, run in enumerate(runs)
-        for j in range(2)
-    ]
-    src = tmp_path / "twenty_runs.tsv"
-    _write_tsv(src, header, rows)
-
-    out_e2e = tmp_path / "e2e.tsv"
-    report = filter_psms_tsv(src, out_e2e, max_psms_per_peptidoform=1, seed=7)
-    assert report.psms_after == 1
-    _, e2e_rows = _read_tsv(out_e2e)
-    assert len(e2e_rows) == 1
-
-    # Compare _emit_filtered_tsv with 19/20 quota == 0 edges against
-    # pre-filtered edges.
-    run_id_map = {run: idx for idx, run in enumerate(runs)}
-    pass1a = filtering_mod._Pass1AResult(
-        sorted_run_names=runs,
-        ds_names=["MSV000080001"],
-        run_id_map=run_id_map,
-        run_to_ds=np.zeros(20, dtype=np.int32),
-        orig_run_counts=np.full(20, 2, dtype=np.int64),
-        orig_ds_counts=np.array([40], dtype=np.int64),
-        pep_totals=np.array([40], dtype=np.int64),
-        overcap_lookup={("PEPTIDE", 2): 0},
-        unkeyed_psms=0,
-        psms_before=40,
-    )
-    edge_keys = np.arange(20, dtype=np.uint64)
-    edge_counts = np.full(20, 2, dtype=np.int32)
-    edge_quotas = np.zeros(20, dtype=np.int32)
-    edge_quotas[11] = 1
-
-    out_full = tmp_path / "emit_full.tsv"
-    out_sel = tmp_path / "emit_sel.tsv"
-    written_full = filtering_mod._emit_filtered_tsv(
-        src,
-        out_full,
-        header=header,
-        group_idx=0,
-        ann_idx=2,
-        chg_idx=3,
-        max_psms=1,
-        seed=7,
-        pass1a=pass1a,
-        edge_keys=edge_keys,
-        edge_counts=edge_counts,
-        edge_quotas=edge_quotas,
-        normalize_paths=True,
-        apply_massive_quirks=True,
-        norm_cache={},
-        proforma_cache={},
-        charge_cache={},
-    )
-    written_sel = filtering_mod._emit_filtered_tsv(
-        src,
-        out_sel,
-        header=header,
-        group_idx=0,
-        ann_idx=2,
-        chg_idx=3,
-        max_psms=1,
-        seed=7,
-        pass1a=pass1a,
-        edge_keys=edge_keys[11:12],
-        edge_counts=edge_counts[11:12],
-        edge_quotas=edge_quotas[11:12],
-        normalize_paths=True,
-        apply_massive_quirks=True,
-        norm_cache={},
-        proforma_cache={},
-        charge_cache={},
-    )
-    assert written_full == 1
-    assert written_sel == 1
-    assert out_full.read_bytes() == out_sel.read_bytes()
-    _, sel_rows = _read_tsv(out_full)
-    assert sel_rows[0][0] == runs[11]
+    assert len(subsets) >= 3

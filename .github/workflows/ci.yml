@@ -81,7 +81,9 @@ jobs:
 
       - name: Run offline test profile
         run: |
-          nextflow run . --help -ansi-log false
+          help_out="$(nextflow run . --help -ansi-log false)"
+          grep -q "MassIVE-KB Spectra Extractor" <<< "$help_out"
+          ! grep -q "Pipeline completed" <<< "$help_out"
           nextflow run . -profile test,uv -ansi-log false
           test -s results_test/massivekb_test.mzpeak
           grep -q "Succeeded: 1" results_test/processing_summary.txt

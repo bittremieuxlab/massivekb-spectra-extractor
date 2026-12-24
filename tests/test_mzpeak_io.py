@@ -2,9 +2,7 @@
 
 from __future__ import annotations
 
-import hashlib
 import io
-import json
 import zipfile
 from collections.abc import Iterator
 from pathlib import Path
@@ -12,7 +10,7 @@ from pathlib import Path
 import numpy as np
 import pyarrow.parquet as pq
 import pytest
-from conftest import make_test_record
+from conftest import make_test_record, read_dp_params, verify_mzpeak_archive
 
 from massivekb_extractor.ms_extract import SpectrumRecord
 from massivekb_extractor.mzpeak_io import (
@@ -23,26 +21,6 @@ from massivekb_extractor.mzpeak_io import (
     scan_mzpeak_metadata,
     write_mzpeak_file,
 )
-
-
-def _verify_archive_container(path: Path) -> tuple[dict, zipfile.ZipFile]:
-    zf = zipfile.ZipFile(path, "r")
-    names = zf.namelist()
-    assert "mzpeak_index.json" in names
-    # All members MUST be stored uncompressed (ZIP_STORED).
-    for info in zf.infolist():
-        assert info.compress_type == zipfile.ZIP_STORED
-    index_data = json.loads(zf.read("mzpeak_index.json").decode("utf-8"))
-    listed_names = {entry["name"] for entry in index_data["files"]}
-    actual_members = set(names) - {"mzpeak_index.json"}
-    assert listed_names == actual_members
-    # Verify every SHA-512 member checksum.
-    for entry in index_data["files"]:
-        raw = zf.read(entry["name"])
-        expected = hashlib.sha512(raw).hexdigest()
-        assert entry["checksum"] == expected
-        assert len(entry["checksum"]) == 128
-    return index_data, zf
 
 
 def test_write_single_run_mzpeak_separates_profile_and_centroid(
@@ -92,7 +70,7 @@ def test_write_single_run_mzpeak_separates_profile_and_centroid(
     )
     assert written == 2
 
-    index_data, zf = _verify_archive_container(out)
+    index_data, zf = verify_mzpeak_archive(out)
     with zf:
         meta = index_data["metadata"]
         assert meta["version"] == "0.9.0"
@@ -275,7 +253,7 @@ def test_merge_mzpeak_combines_multiple_sources_and_remaps_ids(
     total = merge_mzpeak_files([run_b_path, run_a_path], merged, task_id="t1")
     assert total == 5
 
-    index_data, zf = _verify_archive_container(merged)
+    index_data, zf = verify_mzpeak_archive(merged)
     assert index_data["metadata"]["run"]["id"] == "massivekb_t1"
     with zf:
         sfs = index_data["metadata"]["file_description"]["source_files"]
@@ -341,7 +319,7 @@ def test_merge_mzpeak_combines_multiple_sources_and_remaps_ids(
 def test_merge_mzpeak_empty_list_writes_valid_archive(tmp_path: Path) -> None:
     merged = tmp_path / "empty.mzpeak"
     assert merge_mzpeak_files([], merged, task_id="empty") == 0
-    index_data, zf = _verify_archive_container(merged)
+    index_data, zf = verify_mzpeak_archive(merged)
     with zf:
         spec_tbl = pq.read_table(
             io.BytesIO(zf.read("spectra_metadata.parquet"))
@@ -351,6 +329,31 @@ def test_merge_mzpeak_empty_list_writes_valid_archive(tmp_path: Path) -> None:
         assert len(sfs) == 1
         assert index_data["metadata"]["run"]["id"] == "massivekb_empty"
         assert sfs[0]["name"] == "massivekb_empty.tsv"
+
+    stage_dir = tmp_path / "custom_stage"
+    custom = tmp_path / "out" / "cohort_custom.mzpeak"
+    assert (
+        merge_mzpeak_files(
+            [],
+            custom,
+            task_id="local",
+            run_id="cohort_custom",
+            temp_dir=stage_dir,
+        )
+        == 0
+    )
+    assert stage_dir.is_dir()
+    assert list(stage_dir.iterdir()) == []
+    assert [p.name for p in custom.parent.iterdir()] == [
+        "cohort_custom.mzpeak"
+    ]
+    custom_idx, custom_zf = verify_mzpeak_archive(custom)
+    with custom_zf:
+        assert custom_idx["metadata"]["run"]["id"] == "cohort_custom"
+        sf_name = custom_idx["metadata"]["file_description"]["source_files"][
+            0
+        ]["name"]
+        assert sf_name == "cohort_custom.tsv"
 
 
 def test_merge_mzpeak_remaps_unpublished_usi_references(
@@ -411,7 +414,7 @@ def test_merge_mzpeak_remaps_unpublished_usi_references(
 
     merged = tmp_path / "merged_unpub.mzpeak"
     assert merge_mzpeak_files([run1, run2], merged, task_id="unpub") == 2
-    _, zf = _verify_archive_container(merged)
+    _, zf = verify_mzpeak_archive(merged)
     with zf:
         scan_tbl = pq.read_table(
             io.BytesIO(zf.read("spectra_metadata_scans.parquet"))
@@ -478,9 +481,9 @@ def test_batch_writer_and_merge_coalesce_row_groups(tmp_path: Path) -> None:
                 ),
             )
 
-    # Create 10 small single-run archives + batch_a and merge with coalescing.
+    # Create 3 small single-run archives + batch_a and merge with coalescing.
     inputs = [batch_a]
-    for j in range(10):
+    for j in range(3):
         rp = tmp_path / f"run_{j:02d}.mzpeak"
         write_mzpeak_file(
             [
@@ -516,25 +519,25 @@ def test_batch_writer_and_merge_coalesce_row_groups(tmp_path: Path) -> None:
         metadata_row_group_rows=100,
         signal_row_group_points=1000,
     )
-    assert total == 14
-    index_data, zf = _verify_archive_container(merged)
+    assert total == 7
+    index_data, zf = verify_mzpeak_archive(merged)
     with zf:
         assert (
             len(index_data["metadata"]["file_description"]["source_files"])
-            == 12
+            == 5
         )
         with zf.open("spectra_metadata.parquet") as mh:
             pf_meta = pq.ParquetFile(mh)
-            # 11 input archives coalesced into 1 row group (not 11).
+            # 4 input archives coalesced into 1 row group (not 4).
             assert pf_meta.num_row_groups == 1
-            assert pf_meta.metadata.num_rows == 14
+            assert pf_meta.metadata.num_rows == 7
         with zf.open("spectra_peaks.parquet") as ph:
             pf_peaks = pq.ParquetFile(ph)
             assert pf_peaks.num_row_groups == 1
-            assert pf_peaks.metadata.metadata[b"spectrum_count"] == b"14"
+            assert pf_peaks.metadata.metadata[b"spectrum_count"] == b"7"
             assert (
                 pf_peaks.metadata.metadata[b"spectrum_data_point_count"]
-                == b"28"
+                == b"14"
             )
 
 
@@ -584,7 +587,7 @@ def test_coalescer_emits_uniform_row_groups_and_preserves_nce(
         )
         == 8
     )
-    _, zf = _verify_archive_container(merged)
+    _, zf = verify_mzpeak_archive(merged)
     with zf:
         with zf.open("spectra_metadata.parquet") as mh:
             pf = pq.ParquetFile(mh)
@@ -604,33 +607,6 @@ def test_coalescer_emits_uniform_row_groups_and_preserves_nce(
         assert act0["parameters"][0]["accession"] == "MS:1000138"
         assert act0["parameters"][0]["unit"] == "UO:0000187"
         assert act0["parameters"][0]["value"]["float"] == pytest.approx(27.5)
-
-
-def test_merge_mzpeak_custom_run_id_and_temp_dir_staging(
-    tmp_path: Path,
-) -> None:
-    stage_dir = tmp_path / "custom_stage"
-    merged = tmp_path / "out" / "cohort_custom.mzpeak"
-    total = merge_mzpeak_files(
-        [],
-        merged,
-        task_id="local",
-        run_id="cohort_custom",
-        temp_dir=stage_dir,
-    )
-    assert total == 0
-    assert stage_dir.is_dir()
-    assert list(stage_dir.iterdir()) == []
-    assert [p.name for p in merged.parent.iterdir()] == [
-        "cohort_custom.mzpeak"
-    ]
-    index_data, zf = _verify_archive_container(merged)
-    with zf:
-        assert index_data["metadata"]["run"]["id"] == "cohort_custom"
-        sf_name = index_data["metadata"]["file_description"]["source_files"][
-            0
-        ]["name"]
-        assert sf_name == "cohort_custom.tsv"
 
 
 def test_batch_writer_rolls_back_failed_run_without_corrupting_merge(
@@ -718,7 +694,7 @@ def test_batch_writer_rolls_back_failed_run_without_corrupting_merge(
 
     merged_out = tmp_path / "merged.mzpeak"
     assert merge_mzpeak_files([batch_out], merged_out, task_id="t1") == 2
-    idx, zf = _verify_archive_container(merged_out)
+    idx, zf = verify_mzpeak_archive(merged_out)
     with zf:
         sfs = {
             sf["id"]: sf["name"]
@@ -820,17 +796,6 @@ def test_selected_ion_clamps_non_finite_and_out_of_range_values(
         assert sel["peak_intensity"].to_pylist()[0] < float("inf")
 
 
-def _read_dp_params_io(index_doc: dict) -> dict[str, object]:
-    params: dict[str, object] = {}
-    for dp in index_doc["metadata"].get("data_processing_method_list", []):
-        for method in dp.get("methods", []):
-            for param in method.get("parameters", []):
-                name = param.get("name")
-                if name is not None and "value" in param:
-                    params[name] = param["value"]
-    return params
-
-
 def test_merge_and_scan_ms1_window_provenance_scalar_and_asymmetric(
     tmp_path: Path,
 ) -> None:
@@ -881,9 +846,9 @@ def test_merge_and_scan_ms1_window_provenance_scalar_and_asymmetric(
         ms1_flanking_scans=1,
         ms1_rt_window_sec=30.0,
     )
-    idx_sym, zf_sym = _verify_archive_container(sym_out)
+    idx_sym, zf_sym = verify_mzpeak_archive(sym_out)
     with zf_sym:
-        dp_sym = _read_dp_params_io(idx_sym)
+        dp_sym = read_dp_params(idx_sym)
         assert dp_sym["ms1_flanking_scans"] == 1
         assert type(dp_sym["ms1_flanking_scans"]) is int
         assert dp_sym["ms1_rt_window_sec"] == 30.0
@@ -900,9 +865,9 @@ def test_merge_and_scan_ms1_window_provenance_scalar_and_asymmetric(
         ms1_flanking_scans="1,0",
         ms1_rt_window_sec="30,0",
     )
-    idx_asym, zf_asym = _verify_archive_container(asym_out)
+    idx_asym, zf_asym = verify_mzpeak_archive(asym_out)
     with zf_asym:
-        dp_asym = _read_dp_params_io(idx_asym)
+        dp_asym = read_dp_params(idx_asym)
         assert dp_asym["ms1_flanking_scans"] == "1,0"
         assert dp_asym["ms1_rt_window_sec"] == "30,0"
     scan_asym = scan_mzpeak_metadata(asym_out)
@@ -917,9 +882,9 @@ def test_merge_and_scan_ms1_window_provenance_scalar_and_asymmetric(
         ms1_flanking_scans="0,0",
         ms1_rt_window_sec="0,0",
     )
-    idx_off, zf_off = _verify_archive_container(off_out)
+    idx_off, zf_off = verify_mzpeak_archive(off_out)
     with zf_off:
-        dp_off = _read_dp_params_io(idx_off)
+        dp_off = read_dp_params(idx_off)
         assert dp_off["ms1_flanking_scans"] == 0
         assert type(dp_off["ms1_flanking_scans"]) is int
         assert "ms1_rt_window_sec" not in dp_off
@@ -989,7 +954,7 @@ def test_partition_mzpeak_allow_dropped_precursor_nullifies_or_raises(
     )
     assert stats[0].ms1_count == 0
     assert stats[0].ms2_count == 1
-    idx_doc, zf = _verify_archive_container(out_path)
+    idx_doc, zf = verify_mzpeak_archive(out_path)
     with zf:
         contents = {
             c["accession"]

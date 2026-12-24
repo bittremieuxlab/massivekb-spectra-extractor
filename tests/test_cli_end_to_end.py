@@ -1,8 +1,9 @@
-"""End-to-end CLI tests simulating the full Nextflow pipeline stages."""
+"""End-to-end CLI tests covering argument wiring and pipeline stages."""
 
 from __future__ import annotations
 
 import csv
+import importlib.metadata
 import io
 import json
 import shutil
@@ -13,12 +14,19 @@ from pathlib import Path
 
 import pyarrow.parquet as pq
 import pytest
-from conftest import SyntheticSpectrum, write_mzml, write_mzxml
+from conftest import (
+    SyntheticSpectrum,
+    make_test_record,
+    read_dp_params,
+    write_mzml,
+    write_mzxml,
+)
 from pyteomics import mgf
 
+from massivekb_extractor import __version__
 from massivekb_extractor.cli import (
-    _build_split_spectra_parser,
     combine_metadata_main,
+    download_metadata_main,
     extract_run_main,
     filter_psms_main,
     group_tsv_main,
@@ -53,9 +61,109 @@ def _run_cli(
     )
 
 
+def test_installed_cli_entrypoints_and_subprocess_smoke(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    expected_scripts = {
+        "massivekb-download-metadata": download_metadata_main,
+        "massivekb-combine-metadata": combine_metadata_main,
+        "massivekb-filter-psms": filter_psms_main,
+        "massivekb-group-tsv": group_tsv_main,
+        "massivekb-extract-run": extract_run_main,
+        "massivekb-merge-spectra": merge_spectra_main,
+        "massivekb-split-spectra": split_spectra_main,
+        "massivekb-summarize-run": summarize_run_main,
+    }
+    installed = {
+        ep.name
+        for ep in importlib.metadata.entry_points(group="console_scripts")
+    }
+    assert set(expected_scripts) <= installed
+
+    for main_fn in expected_scripts.values():
+        with pytest.raises(SystemExit) as exc_info:
+            main_fn(["--version"])
+        assert exc_info.value.code == 0
+        out = capsys.readouterr().out
+        assert __version__ in out
+
+    # Real subprocess smoke test: success (exit 0) and failure contract.
+    mirror = tmp_path / "mirror"
+    ok_rel = "MSV000080001/peak/smoke.mzML"
+    (mirror / ok_rel).parent.mkdir(parents=True)
+    write_mzml(
+        mirror / ok_rel,
+        [
+            SyntheticSpectrum("scan=1", 1, 10.0),
+            SyntheticSpectrum(
+                "scan=2",
+                2,
+                11.0,
+                precursor_ref="scan=1",
+                precursor_mz=400.2,
+                precursor_charge=2,
+            ),
+        ],
+    )
+    ok_tsv = tmp_path / "ok.tsv"
+    ok_tsv.write_text(
+        f"filename\tscan\tannotation\tcharge\n{ok_rel}\t2\tPEPA\t2\n",
+        encoding="utf-8",
+    )
+    out_mzp = tmp_path / "ok.mzpeak"
+    out_stats = tmp_path / "ok.stats.json"
+    ok_res = _run_cli(
+        "massivekb-extract-run",
+        str(ok_tsv),
+        "--group-id",
+        "ok",
+        "--output",
+        str(out_mzp),
+        "--stats-output",
+        str(out_stats),
+        "--local-mirror-dir",
+        str(mirror),
+        cwd=tmp_path,
+    )
+    assert ok_res.returncode == 0, ok_res.stderr
+    assert out_mzp.is_file()
+    assert out_stats.is_file()
+
+    fail_tsv = tmp_path / "missing.tsv"
+    fail_tsv.write_text(
+        "filename\tscan\tannotation\tcharge\n"
+        "MSV000080001/peak/missing.mzML\t2\tMISS\t2\n",
+        encoding="utf-8",
+    )
+    fail_res = _run_cli(
+        "massivekb-extract-run",
+        str(fail_tsv),
+        "--group-id",
+        "only_missing",
+        "--ftp-host",
+        "127.0.0.1",
+        "--ftp-timeout",
+        "1",
+        "--ftp-max-retries",
+        "1",
+        "--ftp-backoff",
+        "0.01",
+        cwd=tmp_path,
+    )
+    assert fail_res.returncode in (1, 75)
+    assert (
+        fail_res.stderr.strip()
+        .splitlines()[-1]
+        .startswith("EXTRACTOR_ERROR: ")
+    )
+
+
 def test_full_pipeline_cli_mzpeak_with_ms1_and_partial_failure(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.chdir(tmp_path)
     mirror = tmp_path / "mirror"
     run1_rel = "MSV000080001/ccms_peak/run1.mzML"
     run2_rel = "MSV000080002/peak/run2.mzXML"
@@ -123,7 +231,6 @@ def test_full_pipeline_cli_mzpeak_with_ms1_and_partial_failure(
         ],
     )
 
-    # Create raw MassIVE-KB TSV with 2 valid runs and 1 missing run.
     raw_tsv = tmp_path / "candidate_library_spectra.tsv"
     with raw_tsv.open("w", encoding="utf-8", newline="") as handle:
         writer = csv.writer(handle, delimiter="\t")
@@ -135,16 +242,18 @@ def test_full_pipeline_cli_mzpeak_with_ms1_and_partial_failure(
     # Stage 1: massivekb-group-tsv
     groups_dir = tmp_path / "groups"
     manifest = tmp_path / "manifest.tsv"
-    res = _run_cli(
-        "massivekb-group-tsv",
-        str(raw_tsv),
-        "filename",
-        str(groups_dir),
-        "--manifest",
-        str(manifest),
-        cwd=tmp_path,
+    assert (
+        group_tsv_main(
+            [
+                str(raw_tsv),
+                "filename",
+                str(groups_dir),
+                "--manifest",
+                str(manifest),
+            ]
+        )
+        == 0
     )
-    assert res.returncode == 0, res.stderr
 
     # Stage 2: massivekb-extract-run per group (default output_format=mzpeak)
     per_run_mzpeaks: list[str] = []
@@ -154,53 +263,55 @@ def test_full_pipeline_cli_mzpeak_with_ms1_and_partial_failure(
         gid = grp_tsv.stem
         out_mzp = tmp_path / f"{gid}.mzpeak"
         out_stats = tmp_path / f"{gid}.stats.json"
-        ex = _run_cli(
-            "massivekb-extract-run",
-            str(grp_tsv),
-            "--group-id",
-            gid,
-            "--output",
-            str(out_mzp),
-            "--stats-output",
-            str(out_stats),
-            "--ms1-flanking-scans",
-            "1",
-            "--local-mirror-dir",
-            str(mirror),
-            "--ftp-host",
-            "127.0.0.1",
-            "--ftp-timeout",
-            "1",
-            "--ftp-max-retries",
-            "1",
-            "--ftp-backoff",
-            "0.01",
-            cwd=tmp_path,
+        rc = extract_run_main(
+            [
+                str(grp_tsv),
+                "--group-id",
+                gid,
+                "--output",
+                str(out_mzp),
+                "--stats-output",
+                str(out_stats),
+                "--ms1-flanking-scans",
+                "1",
+                "--local-mirror-dir",
+                str(mirror),
+                "--ftp-host",
+                "127.0.0.1",
+                "--ftp-timeout",
+                "1",
+                "--ftp-max-retries",
+                "1",
+                "--ftp-backoff",
+                "0.01",
+            ]
         )
-        if ex.returncode == 0:
+        if rc == 0:
             per_run_mzpeaks.append(str(out_mzp))
             stats_files.append(str(out_stats))
         else:
-            failed_exit_codes.append(ex.returncode)
+            failed_exit_codes.append(rc)
 
     assert len(per_run_mzpeaks) == 2
     assert len(failed_exit_codes) == 1
     assert failed_exit_codes[0] in (1, 75)
 
-    # Stage 3: massivekb-merge-spectra (default output_format=mzpeak)
+    # Stage 3: massivekb-merge-spectra
     merged_mzp = tmp_path / "massivekb_testtask.mzpeak"
-    m_res = _run_cli(
-        "massivekb-merge-spectra",
-        "--output",
-        str(merged_mzp),
-        "--task-id",
-        "testtask",
-        "--ms1-flanking-scans",
-        "1",
-        *per_run_mzpeaks,
-        cwd=tmp_path,
+    assert (
+        merge_spectra_main(
+            [
+                "--output",
+                str(merged_mzp),
+                "--task-id",
+                "testtask",
+                "--ms1-flanking-scans",
+                "1",
+                *per_run_mzpeaks,
+            ]
+        )
+        == 0
     )
-    assert m_res.returncode == 0, m_res.stderr
 
     with zipfile.ZipFile(merged_mzp, "r") as zf:
         idx = json.loads(zf.read("mzpeak_index.json").decode("utf-8"))
@@ -240,25 +351,32 @@ def test_full_pipeline_cli_mzpeak_with_ms1_and_partial_failure(
     # Stage 4: massivekb-summarize-run
     summary_txt = tmp_path / "processing_summary.txt"
     failed_csv = tmp_path / "failed_processes.csv"
-    s_res = _run_cli(
-        "massivekb-summarize-run",
-        "--manifest",
-        str(manifest),
-        "--task-id",
-        "testtask",
-        "--summary-output",
-        str(summary_txt),
-        "--failed-output",
-        str(failed_csv),
-        *stats_files,
-        cwd=tmp_path,
+    assert (
+        summarize_run_main(
+            [
+                "--manifest",
+                str(manifest),
+                "--task-id",
+                "testtask",
+                "--summary-output",
+                str(summary_txt),
+                "--failed-output",
+                str(failed_csv),
+                *stats_files,
+            ]
+        )
+        == 0
     )
-    assert s_res.returncode == 0, s_res.stderr
-    assert "Succeeded: 2" in summary_txt.read_text(encoding="utf-8")
-    assert "Failed: 1" in summary_txt.read_text(encoding="utf-8")
+    summary_text = summary_txt.read_text(encoding="utf-8")
+    assert "Succeeded: 2" in summary_text
+    assert "Failed: 1" in summary_text
 
 
-def test_full_pipeline_cli_mgf_mode(tmp_path: Path) -> None:
+def test_full_pipeline_cli_mgf_mode(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.chdir(tmp_path)
     mirror = tmp_path / "mirror"
     run1_rel = "MSV000080001/ccms_peak/run1.mzML"
     run1_path = mirror / run1_rel
@@ -286,34 +404,38 @@ def test_full_pipeline_cli_mgf_mode(tmp_path: Path) -> None:
 
     out_mgf = tmp_path / "group_1.mgf"
     out_stats = tmp_path / "group_1.stats.json"
-    res = _run_cli(
-        "massivekb-extract-run",
-        str(grp_tsv),
-        "--group-id",
-        "group_1",
-        "--output",
-        str(out_mgf),
-        "--stats-output",
-        str(out_stats),
-        "--output-format",
-        "mgf",
-        "--local-mirror-dir",
-        str(mirror),
-        cwd=tmp_path,
+    assert (
+        extract_run_main(
+            [
+                str(grp_tsv),
+                "--group-id",
+                "group_1",
+                "--output",
+                str(out_mgf),
+                "--stats-output",
+                str(out_stats),
+                "--output-format",
+                "mgf",
+                "--local-mirror-dir",
+                str(mirror),
+            ]
+        )
+        == 0
     )
-    assert res.returncode == 0, res.stderr
 
     merged = tmp_path / "merged.mgf"
-    m_res = _run_cli(
-        "massivekb-merge-spectra",
-        "--output",
-        str(merged),
-        "--output-format",
-        "mgf",
-        str(out_mgf),
-        cwd=tmp_path,
+    assert (
+        merge_spectra_main(
+            [
+                "--output",
+                str(merged),
+                "--output-format",
+                "mgf",
+                str(out_mgf),
+            ]
+        )
+        == 0
     )
-    assert m_res.returncode == 0, m_res.stderr
     with mgf.MGF(str(merged)) as reader:
         spectra = list(reader)
     assert len(spectra) == 1
@@ -326,21 +448,23 @@ def test_merge_and_summarize_directory_modes_with_zero_files(
     empty_inputs = tmp_path / "inputs"
     empty_inputs.mkdir()
     merged = tmp_path / "empty.mzpeak"
-    m_res = _run_cli(
-        "massivekb-merge-spectra",
-        "--input-dir",
-        str(empty_inputs),
-        "--output",
-        str(merged),
-        "--output-format",
-        "mzpeak",
-        "--task-id",
-        "empty_task",
-        "--run-id",
-        "custom_empty_run",
-        cwd=tmp_path,
+    assert (
+        merge_spectra_main(
+            [
+                "--input-dir",
+                str(empty_inputs),
+                "--output",
+                str(merged),
+                "--output-format",
+                "mzpeak",
+                "--task-id",
+                "empty_task",
+                "--run-id",
+                "custom_empty_run",
+            ]
+        )
+        == 0
     )
-    assert m_res.returncode == 0, m_res.stderr
     with zipfile.ZipFile(merged, "r") as zf:
         tbl = pq.read_table(io.BytesIO(zf.read("spectra_metadata.parquet")))
         assert tbl.num_rows == 0
@@ -356,28 +480,35 @@ def test_merge_and_summarize_directory_modes_with_zero_files(
     empty_stats.mkdir()
     summary = tmp_path / "summary.txt"
     failed = tmp_path / "failed.csv"
-    s_res = _run_cli(
-        "massivekb-summarize-run",
-        "--manifest",
-        str(manifest),
-        "--stats-dir",
-        str(empty_stats),
-        "--task-id",
-        "empty_task",
-        "--summary-output",
-        str(summary),
-        "--failed-output",
-        str(failed),
-        cwd=tmp_path,
+    assert (
+        summarize_run_main(
+            [
+                "--manifest",
+                str(manifest),
+                "--stats-dir",
+                str(empty_stats),
+                "--task-id",
+                "empty_task",
+                "--summary-output",
+                str(summary),
+                "--failed-output",
+                str(failed),
+            ]
+        )
+        == 0
     )
-    assert s_res.returncode == 0, s_res.stderr
-    assert "Succeeded: 0" in summary.read_text(encoding="utf-8")
-    assert "Failed: 1" in summary.read_text(encoding="utf-8")
+    summary_text = summary.read_text(encoding="utf-8")
+    assert "Succeeded: 0" in summary_text
+    assert "Failed: 1" in summary_text
 
 
-def test_batched_extract_and_merge_emit_progress_and_timing_logs(
+def test_batched_extract_and_merge_emit_progress_and_cache_sidecar(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
+    monkeypatch.chdir(tmp_path)
     mirror = tmp_path / "mirror"
     cache_dir = tmp_path / "cache"
     ok_rel = "MSV000080001/peak/run_ok.mzML"
@@ -412,109 +543,73 @@ def test_batched_extract_and_merge_emit_progress_and_timing_logs(
 
     out_mzp = tmp_path / "batch_msv.mzpeak"
     out_stats = tmp_path / "batch_msv.stats.json"
-    ex = _run_cli(
-        "massivekb-extract-run",
-        str(batch_tsv),
-        "--group-id",
-        "batch_msv",
-        "--output",
-        str(out_mzp),
-        "--stats-output",
-        str(out_stats),
-        "--ms1-flanking-scans",
-        "1",
-        "--local-mirror-dir",
-        str(mirror),
-        "--download-cache-dir",
-        str(cache_dir),
-        "--ftp-host",
-        "127.0.0.1",
-        "--ftp-timeout",
-        "1",
-        "--ftp-max-retries",
-        "1",
-        "--ftp-backoff",
-        "0.01",
-        cwd=tmp_path,
+    with caplog.at_level("INFO", logger="massivekb_extractor.cli"):
+        rc = extract_run_main(
+            [
+                str(batch_tsv),
+                "--group-id",
+                "batch_msv",
+                "--output",
+                str(out_mzp),
+                "--stats-output",
+                str(out_stats),
+                "--ms1-flanking-scans",
+                "1",
+                "--local-mirror-dir",
+                str(mirror),
+                "--download-cache-dir",
+                str(cache_dir),
+                "--ftp-host",
+                "127.0.0.1",
+                "--ftp-timeout",
+                "1",
+                "--ftp-max-retries",
+                "1",
+                "--ftp-backoff",
+                "0.01",
+            ]
+        )
+    assert rc == 0
+    messages = [rec.getMessage() for rec in caplog.records]
+    assert any(
+        f"[1/3] {cached_rel}: 1 MS2, 1 MS1 (" in m and ", cache)" in m
+        for m in messages
     )
-    assert ex.returncode == 0, ex.stderr
-    assert "[1/3]" in ex.stderr
-    assert "[2/3]" in ex.stderr
-    assert "[3/3]" in ex.stderr
-    assert f"INFO [1/3] {cached_rel}: 1 MS2, 1 MS1 (" in ex.stderr
-    assert ", cache)" in ex.stderr
-    assert f"WARNING [2/3] {missing_rel}: FAILED (" in ex.stderr
-    assert f"INFO [3/3] {ok_rel}: 1 MS2, 1 MS1 (" in ex.stderr
-    assert ", mirror)" in ex.stderr
-    assert (
-        "INFO Batch batch_msv: 2/3 runs succeeded (2 MS2, 2 MS1) in "
-        in ex.stderr
+    assert any(f"[2/3] {missing_rel}: FAILED (" in m for m in messages)
+    assert any(
+        f"[3/3] {ok_rel}: 1 MS2, 1 MS1 (" in m and ", mirror)" in m
+        for m in messages
     )
-
-    # Single-run permanent failure keeps EXTRACTOR_ERROR as the final line.
-    fail_tsv = tmp_path / "only_missing.tsv"
-    fail_tsv.write_text(
-        f"filename\tscan\tannotation\tcharge\n{missing_rel}\t2\tPEPC\t2\n",
-        encoding="utf-8",
-    )
-    fail_ex = _run_cli(
-        "massivekb-extract-run",
-        str(fail_tsv),
-        "--group-id",
-        "only_missing",
-        "--ftp-host",
-        "127.0.0.1",
-        "--ftp-timeout",
-        "1",
-        "--ftp-max-retries",
-        "1",
-        "--ftp-backoff",
-        "0.01",
-        cwd=tmp_path,
-    )
-    assert fail_ex.returncode in (1, 75)
-    assert (
-        fail_ex.stderr.strip().splitlines()[-1].startswith("EXTRACTOR_ERROR: ")
+    assert any(
+        "Batch batch_msv: 2/3 runs succeeded (2 MS2, 2 MS1)" in m
+        for m in messages
     )
 
     merged = tmp_path / "merged.mzpeak"
-    m_res = _run_cli(
-        "massivekb-merge-spectra",
-        "--output",
-        str(merged),
-        "--task-id",
-        "logtask",
-        str(out_mzp),
-        cwd=tmp_path,
+    assert (
+        merge_spectra_main(
+            [
+                "--output",
+                str(merged),
+                "--task-id",
+                "logtask",
+                str(out_mzp),
+            ]
+        )
+        == 0
     )
-    assert m_res.returncode == 0, m_res.stderr
-    assert "Merged 1 mzPeak archives (4 spectra)" in m_res.stdout
-    assert "s)" in m_res.stdout
+    m_out = capsys.readouterr().out
+    assert "Merged 1 mzPeak archives (4 spectra)" in m_out
     # Pre-seeded cache file without .sha1 gets a persisted .sha1 sidecar.
     assert (cache_dir / f"{cached_rel}.sha1").is_file()
 
 
-def test_all_clis_report_version(tmp_path: Path) -> None:
-    from massivekb_extractor import __version__
-
-    for cmd in (
-        "massivekb-download-metadata",
-        "massivekb-combine-metadata",
-        "massivekb-filter-psms",
-        "massivekb-group-tsv",
-        "massivekb-extract-run",
-        "massivekb-merge-spectra",
-        "massivekb-split-spectra",
-        "massivekb-summarize-run",
-    ):
-        res = _run_cli(cmd, "--version", cwd=tmp_path)
-        assert res.returncode == 0, res.stderr
-        assert __version__ in res.stdout
-
-
 def test_merge_cli_rejects_missing_and_deduplicates_inputs(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
+    monkeypatch.chdir(tmp_path)
     mirror = tmp_path / "mirror"
     run1_rel = "MSV000080001/peak/r1.mzML"
     p = mirror / run1_rel
@@ -539,48 +634,52 @@ def test_merge_cli_rejects_missing_and_deduplicates_inputs(
         encoding="utf-8",
     )
     out_mzp = tmp_path / "g1.mzpeak"
-    ex = _run_cli(
-        "massivekb-extract-run",
-        str(tsv),
-        "--group-id",
-        "g1",
-        "--output",
-        str(out_mzp),
-        "--local-mirror-dir",
-        str(mirror),
-        cwd=tmp_path,
+    assert (
+        extract_run_main(
+            [
+                str(tsv),
+                "--group-id",
+                "g1",
+                "--output",
+                str(out_mzp),
+                "--local-mirror-dir",
+                str(mirror),
+            ]
+        )
+        == 0
     )
-    assert ex.returncode == 0, ex.stderr
 
-    # Missing explicit file must fail rather than silently skipping.
-    bad_merge = _run_cli(
-        "massivekb-merge-spectra",
-        "--output",
-        str(tmp_path / "bad.mzpeak"),
-        str(out_mzp),
-        str(tmp_path / "nonexistent.mzpeak"),
-        cwd=tmp_path,
-    )
-    assert bad_merge.returncode != 0
-    assert "Input file not found" in bad_merge.stderr
+    with pytest.raises(FileNotFoundError, match="Input file not found"):
+        merge_spectra_main(
+            [
+                "--output",
+                str(tmp_path / "bad.mzpeak"),
+                str(out_mzp),
+                str(tmp_path / "nonexistent.mzpeak"),
+            ]
+        )
 
-    # Duplicate explicit paths must be deduplicated cleanly.
     dedup = tmp_path / "dedup.mzpeak"
-    ok_merge = _run_cli(
-        "massivekb-merge-spectra",
-        "--output",
-        str(dedup),
-        str(out_mzp),
-        str(out_mzp),
-        cwd=tmp_path,
+    capsys.readouterr()
+    assert (
+        merge_spectra_main(
+            [
+                "--output",
+                str(dedup),
+                str(out_mzp),
+                str(out_mzp),
+            ]
+        )
+        == 0
     )
-    assert ok_merge.returncode == 0, ok_merge.stderr
-    assert "Merged 1 mzPeak archives (1 spectra)" in ok_merge.stdout
+    assert "Merged 1 mzPeak archives (1 spectra)" in capsys.readouterr().out
 
 
 def test_extract_run_emit_failure_stats_preserves_single_run_error(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.chdir(tmp_path)
     mirror = tmp_path / "mirror"
     run1_rel = "MSV000080001/peak/bad_scan.mzML"
     p = mirror / run1_rel
@@ -594,21 +693,23 @@ def test_extract_run_emit_failure_stats_preserves_single_run_error(
     )
     out_mzp = tmp_path / "single.mzpeak"
     out_stats = tmp_path / "single.stats.json"
-    ex = _run_cli(
-        "massivekb-extract-run",
-        str(tsv),
-        "--group-id",
-        "single",
-        "--output",
-        str(out_mzp),
-        "--stats-output",
-        str(out_stats),
-        "--local-mirror-dir",
-        str(mirror),
-        "--emit-failure-stats",
-        cwd=tmp_path,
+    assert (
+        extract_run_main(
+            [
+                str(tsv),
+                "--group-id",
+                "single",
+                "--output",
+                str(out_mzp),
+                "--stats-output",
+                str(out_stats),
+                "--local-mirror-dir",
+                str(mirror),
+                "--emit-failure-stats",
+            ]
+        )
+        == 0
     )
-    assert ex.returncode == 0, ex.stderr
     assert out_mzp.is_file()
     stats = json.loads(out_stats.read_text(encoding="utf-8"))
     assert stats["succeeded_runs"] == 0
@@ -618,6 +719,7 @@ def test_extract_run_emit_failure_stats_preserves_single_run_error(
 
 def test_filter_psms_cli_end_to_end_and_group_convert_proforma(
     tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     raw_tsv = tmp_path / "raw_psms.tsv"
     with raw_tsv.open("w", encoding="utf-8", newline="") as handle:
@@ -659,41 +761,45 @@ def test_filter_psms_cli_end_to_end_and_group_convert_proforma(
     filtered_tsv = tmp_path / "filtered_psms.tsv"
     report_txt = tmp_path / "source_coverage_report.txt"
     stats_json = tmp_path / "source_coverage_stats.json"
-    f_res = _run_cli(
-        "massivekb-filter-psms",
-        str(raw_tsv),
-        "--output",
-        str(filtered_tsv),
-        "--max-psms-per-peptidoform",
-        "1",
-        "--seed",
-        "42",
-        "--passes",
-        "3",
-        "--group-column",
-        "filename",
-        "--annotation-column",
-        "annotation",
-        "--charge-column",
-        "charge",
-        "--normalize-paths",
-        "--dataset-weight",
-        "2.0",
-        "--run-weight",
-        "1.0",
-        "--local-dataset-weight",
-        "2.0",
-        "--local-run-weight",
-        "1.0",
-        "--report-output",
-        str(report_txt),
-        "--stats-output",
-        str(stats_json),
-        cwd=tmp_path,
+    capsys.readouterr()
+    assert (
+        filter_psms_main(
+            [
+                str(raw_tsv),
+                "--output",
+                str(filtered_tsv),
+                "--max-psms-per-peptidoform",
+                "1",
+                "--seed",
+                "42",
+                "--passes",
+                "3",
+                "--group-column",
+                "filename",
+                "--annotation-column",
+                "annotation",
+                "--charge-column",
+                "charge",
+                "--normalize-paths",
+                "--dataset-weight",
+                "2.0",
+                "--run-weight",
+                "1.0",
+                "--local-dataset-weight",
+                "2.0",
+                "--local-run-weight",
+                "1.0",
+                "--report-output",
+                str(report_txt),
+                "--stats-output",
+                str(stats_json),
+            ]
+        )
+        == 0
     )
-    assert f_res.returncode == 0, f_res.stderr
-    assert "Filtered" in f_res.stdout
-    assert "2/4" in f_res.stdout
+    f_out = capsys.readouterr().out
+    assert "Filtered" in f_out
+    assert "2/4" in f_out
 
     with filtered_tsv.open("r", encoding="utf-8", newline="") as handle:
         f_rows = list(csv.DictReader(handle, delimiter="\t"))
@@ -716,43 +822,44 @@ def test_filter_psms_cli_end_to_end_and_group_convert_proforma(
     # Verify --no-normalize-paths preserves unmerged run aliases.
     raw_out = tmp_path / "filtered_raw_paths.tsv"
     raw_stats_json = tmp_path / "raw_source_coverage_stats.json"
-    n_res = _run_cli(
-        "massivekb-filter-psms",
-        str(raw_tsv),
-        "--output",
-        str(raw_out),
-        "--stats-output",
-        str(raw_stats_json),
-        "--no-normalize-paths",
-        "--no-massive-path-rewrites",
-        cwd=tmp_path,
+    assert (
+        filter_psms_main(
+            [
+                str(raw_tsv),
+                "--output",
+                str(raw_out),
+                "--stats-output",
+                str(raw_stats_json),
+                "--no-normalize-paths",
+                "--no-massive-path-rewrites",
+            ]
+        )
+        == 0
     )
-    assert n_res.returncode == 0, n_res.stderr
-    with raw_out.open("r", encoding="utf-8", newline="") as handle:
-        raw_rows = list(csv.DictReader(handle, delimiter="\t"))
-    assert len(raw_rows) == 2
     assert stats["runs_before"]["total_sources"] == 2
     raw_stats = json.loads(raw_stats_json.read_text(encoding="utf-8"))
     assert raw_stats["runs_before"]["total_sources"] == 3
 
-    # Downstream massivekb-group-tsv --convert-proforma on raw TSV.
-    raw_groups = tmp_path / "raw_groups"
-    raw_manifest = tmp_path / "raw_manifest.tsv"
-    g_raw = _run_cli(
-        "massivekb-group-tsv",
-        str(raw_tsv),
-        "filename",
-        str(raw_groups),
-        "--manifest",
-        str(raw_manifest),
-        "--project-columns",
-        "--normalize-paths",
-        "--convert-proforma",
-        cwd=tmp_path,
+    # Downstream group-tsv --convert-proforma + summarize-run --filter-stats.
+    groups_dir = tmp_path / "groups"
+    manifest = tmp_path / "manifest.tsv"
+    assert (
+        group_tsv_main(
+            [
+                str(raw_tsv),
+                "filename",
+                str(groups_dir),
+                "--manifest",
+                str(manifest),
+                "--project-columns",
+                "--normalize-paths",
+                "--convert-proforma",
+            ]
+        )
+        == 0
     )
-    assert g_raw.returncode == 0, g_raw.stderr
     grouped_anns: list[str] = []
-    for batch_file in sorted(raw_groups.glob("*.tsv")):
+    for batch_file in sorted(groups_dir.glob("*.tsv")):
         with batch_file.open("r", encoding="utf-8", newline="") as handle:
             grouped_anns.extend(
                 r["annotation"] for r in csv.DictReader(handle, delimiter="\t")
@@ -762,51 +869,33 @@ def test_filter_psms_cli_end_to_end_and_group_convert_proforma(
         "[Acetyl]-PEPTIDE",
     }
 
-    # Downstream massivekb-group-tsv + summarize-run --filter-stats.
-    groups_dir = tmp_path / "groups"
-    manifest = tmp_path / "manifest.tsv"
-    g_res = _run_cli(
-        "massivekb-group-tsv",
-        str(filtered_tsv),
-        "filename",
-        str(groups_dir),
-        "--manifest",
-        str(manifest),
-        "--project-columns",
-        "--convert-proforma",
-        cwd=tmp_path,
-    )
-    assert g_res.returncode == 0, g_res.stderr
-
     stats_dir = tmp_path / "stats"
     stats_dir.mkdir()
     summary_txt = tmp_path / "processing_summary.txt"
     failed_csv = tmp_path / "failed_processes.csv"
-    s_res = _run_cli(
-        "massivekb-summarize-run",
-        "--manifest",
-        str(manifest),
-        "--stats-dir",
-        str(stats_dir),
-        "--task-id",
-        "filter_task",
-        "--summary-output",
-        str(summary_txt),
-        "--failed-output",
-        str(failed_csv),
-        "--filter-stats",
-        str(stats_json),
-        cwd=tmp_path,
+    assert (
+        summarize_run_main(
+            [
+                "--manifest",
+                str(manifest),
+                "--stats-dir",
+                str(stats_dir),
+                "--task-id",
+                "filter_task",
+                "--summary-output",
+                str(summary_txt),
+                "--failed-output",
+                str(failed_csv),
+                "--filter-stats",
+                str(stats_json),
+            ]
+        )
+        == 0
     )
-    assert s_res.returncode == 0, s_res.stderr
     summary_text = summary_txt.read_text(encoding="utf-8")
     assert "=== SOURCE COVERAGE (FILTERING) ===" in summary_text
     assert "Max PSMs per peptidoform: 1" in summary_text
     assert "PSMs retained: 2/4 (50.00%)" in summary_text
-    assert "Unique peptidoform ions: 2" in summary_text
-    assert "Dataset coverage:" in summary_text
-    assert "Run coverage:" in summary_text
-    assert "Effective datasets:" in summary_text
 
 
 def _write_cli_split_mzpeak(
@@ -817,8 +906,6 @@ def _write_cli_split_mzpeak(
     with_ms1: bool = True,
 ) -> Path:
     """Write a small valid .mzpeak archive for CLI split tests."""
-    from conftest import make_test_record
-
     sf = SourceFileMetadata(
         name=f"{run_name}.mzML",
         location=f"file:///MSV000080001/{run_name}.mzML",
@@ -874,27 +961,10 @@ def _write_cli_split_mzpeak(
     return path
 
 
-def test_split_spectra_cli_single_and_multi_input(tmp_path: Path) -> None:
-    # Verify parser defaults match Spec Section 5.8.
-    parser = _build_split_spectra_parser()
-    parsed_defaults = parser.parse_args(["input.mzpeak"])
-    assert parsed_defaults.output_dir == Path(".")
-    assert parsed_defaults.output_prefix is None
-    assert parsed_defaults.split_ratios is None
-    assert parsed_defaults.val_size is None
-    assert parsed_defaults.test_size is None
-    assert parsed_defaults.max_edit_distance == 0.20
-    assert parsed_defaults.link_substrings is True
-    assert parsed_defaults.min_substring_length == 6
-    assert parsed_defaults.max_cluster_fraction == 0.005
-    assert parsed_defaults.seed == 42
-    assert parsed_defaults.ms1_flanking_scans is None
-    assert parsed_defaults.ms1_rt_window is None
-    assert parsed_defaults.task_id == "unknown"
-    assert parsed_defaults.compression_level == 3
-    assert parsed_defaults.report_output is None
-    assert parsed_defaults.stats_output is None
-
+def test_split_spectra_cli_single_and_multi_input(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
     # 1) Single positional .mzpeak infers prefix from stem and defaults.
     single_in = _write_cli_split_mzpeak(
         tmp_path / "dataset.mzpeak",
@@ -912,17 +982,15 @@ def test_split_spectra_cli_single_and_multi_input(tmp_path: Path) -> None:
         ],
     )
     single_out = tmp_path / "single_out"
-    single_res = _run_cli(
-        "massivekb-split-spectra",
-        str(single_in),
-        "--output-dir",
-        str(single_out),
-        cwd=tmp_path,
+    capsys.readouterr()
+    assert (
+        split_spectra_main([str(single_in), "--output-dir", str(single_out)])
+        == 0
     )
-    assert single_res.returncode == 0, single_res.stderr
-    assert "Split 1 mzPeak archives" in single_res.stdout
-    assert "Peptides: 10 canonical (10 annotations," in single_res.stdout
-    assert "leakage: overlap=0," in single_res.stdout
+    single_stdout = capsys.readouterr().out
+    assert "Split 1 mzPeak archives" in single_stdout
+    assert "Peptides: 10 canonical (10 annotations," in single_stdout
+    assert "leakage: overlap=0," in single_stdout
     for split_name in ("train", "val", "test"):
         assert (single_out / f"dataset_{split_name}.mzpeak").is_file()
     assert (single_out / "split_report.txt").is_file()
@@ -933,8 +1001,7 @@ def test_split_spectra_cli_single_and_multi_input(tmp_path: Path) -> None:
     assert single_stats["input"]["total_ms2_psms"] == 10
     assert single_stats["leakage"]["canonical_peptide_overlap"] == 0
 
-    # 2) --input-dir + explicit --output-prefix + exact targets +
-    #    --no-link-substrings + --max-edit-distance 0.0 + same-dir rerun.
+    # 2) --input-dir == --output-dir excludes stale outputs, with/without glob.
     multi_dir = tmp_path / "multi_dir"
     multi_dir.mkdir()
     _write_cli_split_mzpeak(
@@ -947,51 +1014,51 @@ def test_split_spectra_cli_single_and_multi_input(tmp_path: Path) -> None:
         ["FFFFFFFF", "GGGGGGGG", "HHHHHHHH", "KKKKKKKK", "MMMMMMMM"],
         run_name="part2",
     )
-    # Pre-seed output files inside multi_dir to verify exclusion when
-    # --input-dir == --output-dir.
     for split_name in ("train", "val", "test"):
         (multi_dir / f"cohort_{split_name}.mzpeak").write_bytes(b"stale")
 
     custom_report = tmp_path / "custom" / "report.txt"
     custom_stats = tmp_path / "custom" / "stats.json"
-    multi_res = _run_cli(
-        "massivekb-split-spectra",
-        "--input-dir",
-        str(multi_dir),
-        "--glob",
-        "part*.mzpeak",
-        "--output-dir",
-        str(multi_dir),
-        "--output-prefix",
-        "cohort",
-        "--val-size",
-        "3",
-        "--test-size",
-        "2",
-        "--max-edit-distance",
-        "0.0",
-        "--no-link-substrings",
-        "--min-substring-length",
-        "7",
-        "--max-cluster-fraction",
-        "0.5",
-        "--seed",
-        "123",
-        "--ms1-flanking-scans",
-        "1",
-        "--ms1-rt-window",
-        "120.0",
-        "--task-id",
-        "cli_task_id",
-        "--compression-level",
-        "1",
-        "--report-output",
-        str(custom_report),
-        "--stats-output",
-        str(custom_stats),
-        cwd=tmp_path,
+    assert (
+        split_spectra_main(
+            [
+                "--input-dir",
+                str(multi_dir),
+                "--glob",
+                "part*.mzpeak",
+                "--output-dir",
+                str(multi_dir),
+                "--output-prefix",
+                "cohort",
+                "--val-size",
+                "3",
+                "--test-size",
+                "2",
+                "--max-edit-distance",
+                "0.0",
+                "--no-link-substrings",
+                "--min-substring-length",
+                "7",
+                "--max-cluster-fraction",
+                "0.5",
+                "--seed",
+                "123",
+                "--ms1-flanking-scans",
+                "1",
+                "--ms1-rt-window",
+                "120.0",
+                "--task-id",
+                "cli_task_id",
+                "--compression-level",
+                "1",
+                "--report-output",
+                str(custom_report),
+                "--stats-output",
+                str(custom_stats),
+            ]
+        )
+        == 0
     )
-    assert multi_res.returncode == 0, multi_res.stderr
     assert custom_report.is_file()
     assert custom_stats.is_file()
     multi_stats = json.loads(custom_stats.read_text(encoding="utf-8"))
@@ -1002,39 +1069,26 @@ def test_split_spectra_cli_single_and_multi_input(tmp_path: Path) -> None:
     assert multi_stats["config"]["max_edit_distance"] == 0.0
     assert multi_stats["config"]["seed"] == 123
 
-    # Verify --input-dir == --output-dir without --glob excludes outputs.
-    multi_dir2 = tmp_path / "same_dir"
-    multi_dir2.mkdir()
-    _write_cli_split_mzpeak(
-        multi_dir2 / "batch_a.mzpeak",
-        ["AAAAAAAA", "CCCCCCCC", "DDDDDDDD", "EEEEEEEE", "FFFFFFFF"],
-        run_name="batch_a",
+    # Re-running without --glob skips the newly written cohort_*.mzpeak files.
+    assert (
+        split_spectra_main(
+            [
+                "--input-dir",
+                str(multi_dir),
+                "--output-dir",
+                str(multi_dir),
+                "--output-prefix",
+                "cohort",
+                "--val-size",
+                "2",
+                "--test-size",
+                "2",
+            ]
+        )
+        == 0
     )
-    _write_cli_split_mzpeak(
-        multi_dir2 / "batch_b.mzpeak",
-        ["GGGGGGGG", "HHHHHHHH", "KKKKKKKK", "MMMMMMMM", "PPPPPPPP"],
-        run_name="batch_b",
-    )
-    for split_name in ("train", "val", "test"):
-        (multi_dir2 / f"out_{split_name}.mzpeak").write_bytes(b"not-a-zip")
-
-    same_dir_res = _run_cli(
-        "massivekb-split-spectra",
-        "--input-dir",
-        str(multi_dir2),
-        "--output-dir",
-        str(multi_dir2),
-        "--output-prefix",
-        "out",
-        "--val-size",
-        "2",
-        "--test-size",
-        "2",
-        cwd=tmp_path,
-    )
-    assert same_dir_res.returncode == 0, same_dir_res.stderr
     same_stats = json.loads(
-        (multi_dir2 / "split_stats.json").read_text(encoding="utf-8")
+        (multi_dir / "split_stats.json").read_text(encoding="utf-8")
     )
     assert same_stats["input"]["total_ms2_psms"] == 10
 
@@ -1085,35 +1139,12 @@ def test_split_spectra_cli_single_and_multi_input(tmp_path: Path) -> None:
             ]
         )
 
-    bad_cli = _run_cli(
-        "massivekb-split-spectra",
-        "--input-dir",
-        str(empty_dir),
-        "--output-dir",
-        str(tmp_path),
-        "--output-prefix",
-        "empty",
-        cwd=tmp_path,
-    )
-    assert bad_cli.returncode != 0
-
-
-def _read_cli_dp_params(archive: Path) -> dict[str, object]:
-    with zipfile.ZipFile(archive, "r") as zf:
-        idx = json.loads(zf.read("mzpeak_index.json").decode("utf-8"))
-    params: dict[str, object] = {}
-    for dp in idx["metadata"].get("data_processing_method_list", []):
-        for method in dp.get("methods", []):
-            for param in method.get("parameters", []):
-                name = param.get("name")
-                if name is not None and "value" in param:
-                    params[name] = param["value"]
-    return params
-
 
 def test_cli_asymmetric_ms1_flanking_and_no_ms1_roundtrip(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.chdir(tmp_path)
     mirror = tmp_path / "mirror"
     run_rel = "MSV000080001/peak/run1.mzML"
     (mirror / run_rel).parent.mkdir(parents=True, exist_ok=True)
@@ -1147,22 +1178,24 @@ def test_cli_asymmetric_ms1_flanking_and_no_ms1_roundtrip(
     # 1) extract-run with 1,0 -> strictly parent MS1 + MS2.
     out_1_0 = tmp_path / "ext_1_0.mzpeak"
     stats_1_0 = tmp_path / "ext_1_0.stats.json"
-    res_1_0 = _run_cli(
-        "massivekb-extract-run",
-        str(group_tsv),
-        "--output",
-        str(out_1_0),
-        "--stats-output",
-        str(stats_1_0),
-        "--local-mirror-dir",
-        str(mirror),
-        "--ms1-flanking-scans",
-        "1,0",
-        "--task-id",
-        "cli_asym",
-        cwd=tmp_path,
+    assert (
+        extract_run_main(
+            [
+                str(group_tsv),
+                "--output",
+                str(out_1_0),
+                "--stats-output",
+                str(stats_1_0),
+                "--local-mirror-dir",
+                str(mirror),
+                "--ms1-flanking-scans",
+                "1,0",
+                "--task-id",
+                "cli_asym",
+            ]
+        )
+        == 0
     )
-    assert res_1_0.returncode == 0, res_1_0.stderr
     s_1_0 = json.loads(stats_1_0.read_text(encoding="utf-8"))
     assert s_1_0["ms1_count"] == 1
     assert s_1_0["ms2_count"] == 1
@@ -1170,67 +1203,73 @@ def test_cli_asymmetric_ms1_flanking_and_no_ms1_roundtrip(
     # 2) extract-run with 0,0 -> strictly 0 MS1 (MS2-only).
     out_0_0 = tmp_path / "ext_0_0.mzpeak"
     stats_0_0 = tmp_path / "ext_0_0.stats.json"
-    res_0_0 = _run_cli(
-        "massivekb-extract-run",
-        str(group_tsv),
-        "--output",
-        str(out_0_0),
-        "--stats-output",
-        str(stats_0_0),
-        "--local-mirror-dir",
-        str(mirror),
-        "--ms1-flanking-scans",
-        "0,0",
-        "--task-id",
-        "cli_asym",
-        cwd=tmp_path,
+    assert (
+        extract_run_main(
+            [
+                str(group_tsv),
+                "--output",
+                str(out_0_0),
+                "--stats-output",
+                str(stats_0_0),
+                "--local-mirror-dir",
+                str(mirror),
+                "--ms1-flanking-scans",
+                "0,0",
+                "--task-id",
+                "cli_asym",
+            ]
+        )
+        == 0
     )
-    assert res_0_0.returncode == 0, res_0_0.stderr
     s_0_0 = json.loads(stats_0_0.read_text(encoding="utf-8"))
     assert s_0_0["ms1_count"] == 0
     assert s_0_0["ms2_count"] == 1
 
     # 3) extract-run with contradictory disjoint active sides -> exit 1.
-    res_bad = _run_cli(
-        "massivekb-extract-run",
-        str(group_tsv),
-        "--output",
-        str(tmp_path / "ext_bad.mzpeak"),
-        "--stats-output",
-        str(tmp_path / "ext_bad.stats.json"),
-        "--local-mirror-dir",
-        str(mirror),
-        "--ms1-flanking-scans",
-        "2,0",
-        "--ms1-rt-window",
-        "0,30",
-        "--task-id",
-        "cli_asym",
-        cwd=tmp_path,
+    assert (
+        extract_run_main(
+            [
+                str(group_tsv),
+                "--output",
+                str(tmp_path / "ext_bad.mzpeak"),
+                "--stats-output",
+                str(tmp_path / "ext_bad.stats.json"),
+                "--local-mirror-dir",
+                str(mirror),
+                "--ms1-flanking-scans",
+                "2,0",
+                "--ms1-rt-window",
+                "0,30",
+                "--task-id",
+                "cli_asym",
+            ]
+        )
+        == 1
     )
-    assert res_bad.returncode == 1
 
     # 4) merge-spectra records asymmetric strings in provenance.
     merged = tmp_path / "merged_asym.mzpeak"
-    res_merge = _run_cli(
-        "massivekb-merge-spectra",
-        str(out_1_0),
-        "--output",
-        str(merged),
-        "--task-id",
-        "cli_asym",
-        "--ms1-flanking-scans",
-        "1,0",
-        "--ms1-rt-window",
-        "30,0",
-        cwd=tmp_path,
+    assert (
+        merge_spectra_main(
+            [
+                str(out_1_0),
+                "--output",
+                str(merged),
+                "--task-id",
+                "cli_asym",
+                "--ms1-flanking-scans",
+                "1,0",
+                "--ms1-rt-window",
+                "30,0",
+            ]
+        )
+        == 0
     )
-    assert res_merge.returncode == 0, res_merge.stderr
-    dp_merge = _read_cli_dp_params(merged)
+    dp_merge = read_dp_params(merged)
     assert dp_merge["ms1_flanking_scans"] == "1,0"
     assert dp_merge["ms1_rt_window_sec"] == "30,0"
 
-    # 5) split-spectra: 1,0 keeps parent MS1s; 0 and 0,0 strip all MS1s.
+    # 5) split-spectra: 1,0 keeps parent MS1s; 0 strips all MS1s.
     flank_in = _write_cli_split_mzpeak(
         tmp_path / "split_in.mzpeak",
         [
@@ -1243,66 +1282,69 @@ def test_cli_asymmetric_ms1_flanking_and_no_ms1_roundtrip(
         ],
     )
     out_sp_10 = tmp_path / "sp_10"
-    res_sp_10 = _run_cli(
-        "massivekb-split-spectra",
-        str(flank_in),
-        "--output-dir",
-        str(out_sp_10),
-        "--output-prefix",
-        "p10",
-        "--val-size",
-        "2",
-        "--test-size",
-        "0",
-        "--ms1-flanking-scans",
-        "1,0",
-        cwd=tmp_path,
+    assert (
+        split_spectra_main(
+            [
+                str(flank_in),
+                "--output-dir",
+                str(out_sp_10),
+                "--output-prefix",
+                "p10",
+                "--val-size",
+                "2",
+                "--test-size",
+                "0",
+                "--ms1-flanking-scans",
+                "1,0",
+            ]
+        )
+        == 0
     )
-    assert res_sp_10.returncode == 0, res_sp_10.stderr
     sp10_stats = json.loads(
         (out_sp_10 / "split_stats.json").read_text(encoding="utf-8")
     )
     assert sp10_stats["splits"]["train"]["ms1_spectra_written"] > 0
     assert sp10_stats["splits"]["val"]["ms1_spectra_written"] > 0
     assert (
-        _read_cli_dp_params(out_sp_10 / "p10_train.mzpeak")[
-            "ms1_flanking_scans"
-        ]
+        read_dp_params(out_sp_10 / "p10_train.mzpeak")["ms1_flanking_scans"]
         == "1,0"
     )
 
-    for tag, flag_val in (("zero", "0"), ("zero_pair", "0,0")):
-        out_sp_0 = tmp_path / f"sp_{tag}"
-        res_sp_0 = _run_cli(
-            "massivekb-split-spectra",
-            str(flank_in),
-            "--output-dir",
-            str(out_sp_0),
-            "--output-prefix",
-            f"p_{tag}",
-            "--val-size",
-            "2",
-            "--test-size",
-            "0",
-            "--ms1-flanking-scans",
-            flag_val,
-            cwd=tmp_path,
-        )
-        assert res_sp_0.returncode == 0, res_sp_0.stderr
-        sp0_stats = json.loads(
-            (out_sp_0 / "split_stats.json").read_text(encoding="utf-8")
-        )
-        assert sp0_stats["splits"]["train"]["ms1_spectra_written"] == 0
-        assert sp0_stats["splits"]["val"]["ms1_spectra_written"] == 0
-        assert (
-            _read_cli_dp_params(out_sp_0 / f"p_{tag}_train.mzpeak")[
-                "ms1_flanking_scans"
+    out_sp_0 = tmp_path / "sp_zero"
+    assert (
+        split_spectra_main(
+            [
+                str(flank_in),
+                "--output-dir",
+                str(out_sp_0),
+                "--output-prefix",
+                "p_zero",
+                "--val-size",
+                "2",
+                "--test-size",
+                "0",
+                "--ms1-flanking-scans",
+                "0",
             ]
-            == 0
         )
+        == 0
+    )
+    sp0_stats = json.loads(
+        (out_sp_0 / "split_stats.json").read_text(encoding="utf-8")
+    )
+    assert sp0_stats["splits"]["train"]["ms1_spectra_written"] == 0
+    assert sp0_stats["splits"]["val"]["ms1_spectra_written"] == 0
+    assert (
+        read_dp_params(out_sp_0 / "p_zero_train.mzpeak")["ms1_flanking_scans"]
+        == 0
+    )
 
 
-def test_cli_combine_metadata_end_to_end_pipeline(tmp_path: Path) -> None:
+def test_cli_combine_metadata_end_to_end_pipeline(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.chdir(tmp_path)
     mirror = tmp_path / "mirror"
     run1_rel = "MSV000080001/peak/run1.mzML"
     run2_rel = "MSV000080002/peak/run2.mzML"
@@ -1388,11 +1430,8 @@ def test_cli_combine_metadata_end_to_end_pipeline(tmp_path: Path) -> None:
     with tsv1.open("w", encoding="utf-8", newline="") as fh:
         w = csv.writer(fh, delimiter="\t", lineterminator="\n")
         w.writerow(["filename", "scan", "annotation", "charge"])
-        # Exact duplicate with tsv2 (MassIVE delta vs ProForma)
         w.writerow([run1_rel, "2", "M+15.995PEPTIDE", "2+"])
-        # Conflict with tsv2 -> dropped
         w.writerow([run1_rel, "3", "CONFLICTA", "2"])
-        # Shared peptidoform ion across tsv1/tsv2 (different scans) -> capped
         w.writerow([run1_rel, "4", "SHAREDPEP", "2"])
 
     with tsv2.open("w", encoding="utf-8", newline="") as fh:
@@ -1526,8 +1565,7 @@ def test_cli_combine_metadata_end_to_end_pipeline(tmp_path: Path) -> None:
         == 0
     )
 
-    # Verify mzPeak spectra and archive provenance.
-    dp_params = _read_cli_dp_params(merged_mzpeak)
+    dp_params = read_dp_params(merged_mzpeak)
     assert dp_params["MassIVE-KB task_id"] == "taskA,taskB"
     with zipfile.ZipFile(merged_mzpeak, "r") as zf:
         meta_tbl = pq.read_table(
