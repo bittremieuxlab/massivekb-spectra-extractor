@@ -6,6 +6,7 @@ import base64
 import struct
 import zlib
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pytest
@@ -17,8 +18,12 @@ from massivekb_extractor.ms_extract import (
     TargetPSM,
     _parse_optional_int,
     extract_run_spectra,
+    format_ms1_flanking_scans_provenance,
+    format_ms1_rt_window_provenance,
     iter_run_spectra,
     load_group_psms,
+    parse_ms1_flanking_scans,
+    parse_ms1_rt_window,
 )
 
 
@@ -718,3 +723,284 @@ def test_streaming_deduplicates_multifunction_ms2_scan_numbers(
         "function=2 process=0 scan=5",
         "function=2 process=0 scan=6",
     ]
+
+
+def test_parse_ms1_window_specs_and_config_validation() -> None:
+    assert parse_ms1_flanking_scans(0) == (0, 0)
+    assert parse_ms1_flanking_scans("0") == (0, 0)
+    assert parse_ms1_flanking_scans("0,0") == (0, 0)
+    assert parse_ms1_flanking_scans(2) == (2, 2)
+    assert parse_ms1_flanking_scans("1,0") == (1, 0)
+    assert parse_ms1_flanking_scans(" 2 : 1 ") == (2, 1)
+    assert parse_ms1_flanking_scans("0/3") == (0, 3)
+    assert parse_ms1_flanking_scans((1, 0)) == (1, 0)
+
+    bad_flanks: tuple[Any, ...] = (
+        True,
+        -1,
+        1.5,
+        "1.5",
+        "-1,0",
+        "1,",
+        ",1",
+        "1,2,3",
+        "",
+        (1, -1),
+        (True, 0),
+    )
+    for bad_flank in bad_flanks:
+        with pytest.raises(ValueError):
+            parse_ms1_flanking_scans(bad_flank)
+
+    assert parse_ms1_rt_window(None) is None
+    assert parse_ms1_rt_window(0) == (0.0, 0.0)
+    assert parse_ms1_rt_window("0,0") == (0.0, 0.0)
+    assert parse_ms1_rt_window(30) == (30.0, 30.0)
+    assert parse_ms1_rt_window("30,0") == (30.0, 0.0)
+    assert parse_ms1_rt_window("0:15.5") == (0.0, 15.5)
+    assert parse_ms1_rt_window("10/5") == (10.0, 5.0)
+    assert parse_ms1_rt_window((25.0, 0.0)) == (25.0, 0.0)
+
+    bad_rts: tuple[Any, ...] = (
+        False,
+        -1.0,
+        "nan",
+        "inf,0",
+        "-5,10",
+        "1,2,3",
+        "",
+        (1.0, float("inf")),
+        (True, 0.0),
+    )
+    for bad_rt in bad_rts:
+        with pytest.raises(ValueError):
+            parse_ms1_rt_window(bad_rt)
+
+    assert format_ms1_flanking_scans_provenance((0, 0)) == 0
+    assert format_ms1_flanking_scans_provenance((1, 1)) == 1
+    assert format_ms1_flanking_scans_provenance((1, 0)) == "1,0"
+    assert format_ms1_rt_window_provenance((30.0, 30.0)) == 30.0
+    assert format_ms1_rt_window_provenance((30.0, 0.0)) == "30,0"
+    assert format_ms1_rt_window_provenance((0.0, 15.5)) == "0,15.5"
+
+    cfg_default = MS1SelectionConfig()
+    assert cfg_default == MS1SelectionConfig(flanking_scans=0)
+    assert cfg_default == MS1SelectionConfig(flanking_scans="0,0")
+    assert cfg_default == MS1SelectionConfig(rt_window_sec="0,0")
+    assert cfg_default.enabled is False
+    assert cfg_default.before_enabled is False
+    assert cfg_default.after_enabled is False
+
+    cfg_parent = MS1SelectionConfig(flanking_scans="1,0")
+    assert cfg_parent.flanking_before == 1
+    assert cfg_parent.flanking_after == 0
+    assert cfg_parent.before_enabled is True
+    assert cfg_parent.after_enabled is False
+    assert cfg_parent.effective_flanking_before == 1
+    assert cfg_parent.effective_flanking_after == 0
+
+    cfg_rt_before = MS1SelectionConfig(rt_window_sec="30,0")
+    assert cfg_rt_before.before_enabled is True
+    assert cfg_rt_before.after_enabled is False
+    assert cfg_rt_before.effective_flanking_before is None
+    assert cfg_rt_before.effective_rt_before_sec == pytest.approx(30.0)
+    assert cfg_rt_before.effective_rt_after_sec is None
+
+    cfg_both = MS1SelectionConfig(flanking_scans="2,0", rt_window_sec=30.0)
+    assert cfg_both.before_enabled is True
+    assert cfg_both.after_enabled is False
+    assert cfg_both.effective_flanking_before == 2
+    assert cfg_both.effective_flanking_after == 0
+    assert cfg_both.effective_rt_before_sec == pytest.approx(30.0)
+
+    with pytest.raises(ValueError, match="overlapping"):
+        MS1SelectionConfig(flanking_scans="2,0", rt_window_sec="0,30")
+    with pytest.raises(ValueError, match="overlapping"):
+        MS1SelectionConfig(flanking_scans="0,1", rt_window_sec="10,0")
+
+
+@pytest.mark.parametrize("indexed", [False, True])
+def test_extract_asymmetric_ms1_and_no_ms1_indexed_and_streaming_parity(
+    tmp_path: Path, indexed: bool
+) -> None:
+    mzml_path = write_mzml(
+        tmp_path / "run.mzML", _standard_dda_spectra(), indexed=indexed
+    )
+    psms = [TargetPSM(scan=4, annotation="PEPTIDE", charge=2)]
+    run_id = "MSV000080001/ccms_peak/run.mzML"
+    expected_ref = "controllerType=0 controllerNumber=1 scan=3"
+
+    for no_ms1_cfg in (
+        MS1SelectionConfig(flanking_scans="0,0"),
+        MS1SelectionConfig(rt_window_sec="0,0"),
+        MS1SelectionConfig(flanking_scans="0,0", rt_window_sec="0"),
+    ):
+        recs = extract_run_spectra(
+            mzml_path, run_id=run_id, target_psms=psms, ms1_config=no_ms1_cfg
+        )
+        assert [r.scan_number for r in recs] == [4]
+        assert recs[0].precursor_spectrum_index is None
+        assert recs[0].precursor_native_id == expected_ref
+
+    cases: list[tuple[MS1SelectionConfig, list[int], int | None]] = [
+        (MS1SelectionConfig(flanking_scans="1,0"), [3, 4], 0),
+        (MS1SelectionConfig(flanking_scans="2,0"), [1, 3, 4], 1),
+        (MS1SelectionConfig(flanking_scans="0,1"), [4, 6], None),
+        (MS1SelectionConfig(flanking_scans="2,1"), [1, 3, 4, 6], 1),
+        (MS1SelectionConfig(rt_window_sec="25,0"), [1, 3, 4], 1),
+        (MS1SelectionConfig(rt_window_sec="0,10"), [4, 6], None),
+        (
+            MS1SelectionConfig(flanking_scans="2,0", rt_window_sec=30.0),
+            [1, 3, 4],
+            1,
+        ),
+        (
+            MS1SelectionConfig(flanking_scans=2, rt_window_sec="30,0"),
+            [1, 3, 4],
+            1,
+        ),
+        (
+            MS1SelectionConfig(flanking_scans="2,1", rt_window_sec="5,25"),
+            [3, 4, 6],
+            0,
+        ),
+    ]
+    for cfg, expected_scans, expected_prec_idx in cases:
+        recs = extract_run_spectra(
+            mzml_path, run_id=run_id, target_psms=psms, ms1_config=cfg
+        )
+        assert [r.scan_number for r in recs] == expected_scans
+        ms2 = next(r for r in recs if r.ms_level == 2)
+        assert ms2.precursor_spectrum_index == expected_prec_idx
+        assert ms2.precursor_native_id == expected_ref
+
+
+@pytest.mark.parametrize("indexed", [False, True])
+def test_extract_non_adjacent_parent_ms1_counts_toward_before_budget(
+    tmp_path: Path, indexed: bool
+) -> None:
+    spectra = [
+        SyntheticSpectrum(
+            "scan=1", 1, 10.0, mzs=(400.0,), intensities=(100.0,)
+        ),
+        SyntheticSpectrum(
+            "scan=2", 1, 12.0, mzs=(410.0,), intensities=(110.0,)
+        ),
+        SyntheticSpectrum(
+            "scan=3",
+            2,
+            14.0,
+            precursor_ref="scan=1",
+            precursor_mz=401.2,
+            precursor_charge=2,
+            mzs=(150.0,),
+            intensities=(50.0,),
+        ),
+        SyntheticSpectrum(
+            "scan=4", 1, 20.0, mzs=(420.0,), intensities=(120.0,)
+        ),
+    ]
+    mzml_path = write_mzml(tmp_path / "non_adj.mzML", spectra, indexed=indexed)
+    psms = [TargetPSM(scan=3, annotation="PEPTIDE", charge=2)]
+    run_id = "MSV000080001/non_adj.mzML"
+
+    recs_1_0 = extract_run_spectra(
+        mzml_path,
+        run_id=run_id,
+        target_psms=psms,
+        ms1_config=MS1SelectionConfig(flanking_scans="1,0"),
+    )
+    assert [r.scan_number for r in recs_1_0] == [1, 3]
+    assert recs_1_0[1].precursor_spectrum_index == 0
+
+    recs_2_0 = extract_run_spectra(
+        mzml_path,
+        run_id=run_id,
+        target_psms=psms,
+        ms1_config=MS1SelectionConfig(flanking_scans="2,0"),
+    )
+    assert [r.scan_number for r in recs_2_0] == [1, 2, 3]
+    assert recs_2_0[2].precursor_spectrum_index == 0
+
+    recs_0_1 = extract_run_spectra(
+        mzml_path,
+        run_id=run_id,
+        target_psms=psms,
+        ms1_config=MS1SelectionConfig(flanking_scans="0,1"),
+    )
+    assert [r.scan_number for r in recs_0_1] == [3, 4]
+    assert recs_0_1[0].precursor_spectrum_index is None
+    assert recs_0_1[0].precursor_native_id == "scan=1"
+
+
+def test_streaming_parent_only_stops_early_and_mzxml_asymmetric(
+    tmp_path: Path,
+) -> None:
+    xml_spectra = [
+        SyntheticSpectrum(
+            "1", 1, 10.0, scan_num=1, mzs=(400.0,), intensities=(100.0,)
+        ),
+        SyntheticSpectrum(
+            "2",
+            2,
+            12.0,
+            scan_num=2,
+            precursor_ref="1",
+            precursor_mz=401.2,
+            precursor_charge=2,
+            mzs=(150.0,),
+            intensities=(50.0,),
+        ),
+        SyntheticSpectrum(
+            "3", 1, 20.0, scan_num=3, mzs=(410.0,), intensities=(110.0,)
+        ),
+    ]
+    mzxml_path = write_mzxml(
+        tmp_path / "asym.mzXML.gz", xml_spectra, gzipped=True
+    )
+    xml_recs = extract_run_spectra(
+        mzxml_path,
+        run_id="MSV000080620/asym.mzXML.gz",
+        target_psms=[TargetPSM(scan=2, annotation="XMLPEP", charge=2)],
+        ms1_config=MS1SelectionConfig(flanking_scans="1,0"),
+    )
+    assert [r.scan_number for r in xml_recs] == [1, 2]
+    assert xml_recs[1].precursor_spectrum_index == 0
+
+    # Trailing MS1 with invalid RT unit raises if read past target MS2.
+    unidx_spectra = [
+        SyntheticSpectrum(
+            "scan=1", 1, 10.0, mzs=(400.0,), intensities=(100.0,)
+        ),
+        SyntheticSpectrum(
+            "scan=2",
+            2,
+            12.0,
+            precursor_ref="scan=1",
+            precursor_mz=401.2,
+            precursor_charge=2,
+            mzs=(150.0,),
+            intensities=(50.0,),
+        ),
+        SyntheticSpectrum(
+            "scan=3",
+            1,
+            20.0,
+            rt_unit="fortnight",
+            mzs=(410.0,),
+            intensities=(110.0,),
+        ),
+    ]
+    unidx_path = write_mzml(
+        tmp_path / "early_stop.mzML", unidx_spectra, indexed=False
+    )
+    early_recs = list(
+        iter_run_spectra(
+            unidx_path,
+            run_id="MSV000080001/early_stop.mzML",
+            target_psms=[TargetPSM(scan=2, annotation="EARLY", charge=2)],
+            ms1_config=MS1SelectionConfig(flanking_scans="1,0"),
+        )
+    )
+    assert [r.scan_number for r in early_recs] == [1, 2]
+    assert early_recs[1].precursor_spectrum_index == 0

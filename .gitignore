@@ -23,3 +23,7 @@ build/
 dist/
 .pytest_cache/
 .ruff_cache/
+
+# Superpowers
+.superpowers/
+docs/superpowers/

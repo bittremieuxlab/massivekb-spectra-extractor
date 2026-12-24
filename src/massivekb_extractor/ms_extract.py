@@ -30,6 +30,10 @@ _SCAN_TOKEN_RES: tuple[re.Pattern[str], ...] = (
 )
 _INDEX_TOKEN_RE = re.compile(r"\bindex=(\d+)\b")
 _INT_ONLY_RE = re.compile(r"^\d+$")
+_MS1_PAIR_SPLIT_RE = re.compile(r"[,/:]")
+
+MS1FlankingInput = int | tuple[int, int] | str
+MS1RtWindowInput = float | int | tuple[float, float] | str | None
 
 _MZML_EXACT_ID_FORMATS: tuple[str, ...] = (
     "controllerType=0 controllerNumber=1 scan=%i",
@@ -128,41 +132,327 @@ class RunBatchEntry:
     target_psms: list[TargetPSM]
 
 
+def parse_ms1_flanking_scans(value: MS1FlankingInput) -> tuple[int, int]:
+    """Parse a symmetric or asymmetric ``before,after`` MS1 scan spec.
+
+    Parameters
+    ----------
+    value : int, tuple[int, int], or str
+        Non-negative integer ``N`` (symmetric ``(N, N)``), 2-tuple
+        ``(before, after)``, or string ``"N"`` / ``"before,after"``
+        (also accepting ``:`` or ``/`` separators). ``0`` or ``"0,0"``
+        disables scan-count selection.
+
+    Returns
+    -------
+    tuple of (int, int)
+        Normalized ``(before, after)`` non-negative scan counts.
+
+    Raises
+    ------
+    ValueError
+        If ``value`` is negative, boolean, non-integer, or malformed.
+    """
+    if isinstance(value, bool):
+        raise ValueError(
+            f"flanking_scans must be >= 0 or 'before,after', got {value!r}"
+        )
+    if isinstance(value, int):
+        if value < 0:
+            raise ValueError(f"flanking_scans must be >= 0, got {value}")
+        return (value, value)
+    if isinstance(value, str):
+        raw = value.strip()
+        if not raw:
+            raise ValueError(
+                f"flanking_scans must not be empty, got {value!r}"
+            )
+        parts = [part.strip() for part in _MS1_PAIR_SPLIT_RE.split(raw)]
+        if len(parts) not in (1, 2) or any(
+            not _INT_ONLY_RE.match(part) for part in parts
+        ):
+            raise ValueError(
+                "flanking_scans must be a non-negative integer or "
+                f"'before,after' pair, got {value!r}"
+            )
+        nums = tuple(int(part) for part in parts)
+        return (nums[0], nums[0]) if len(nums) == 1 else (nums[0], nums[1])
+    if isinstance(value, tuple) and len(value) == 2:
+        before, after = value
+        if (
+            isinstance(before, bool)
+            or isinstance(after, bool)
+            or not isinstance(before, int)
+            or not isinstance(after, int)
+            or before < 0
+            or after < 0
+        ):
+            raise ValueError(
+                "flanking_scans pair must contain non-negative ints, "
+                f"got {value!r}"
+            )
+        return (before, after)
+    raise ValueError(
+        "flanking_scans must be a non-negative int, (before, after) "
+        f"tuple, or 'before,after' string, got {value!r}"
+    )
+
+
+def _normalize_rt_float(val: float, raw: Any) -> float:
+    if not math.isfinite(val) or val < 0.0:
+        raise ValueError(f"rt_window_sec must be finite and >= 0, got {raw!r}")
+    return 0.0 if val == 0.0 else val
+
+
+def parse_ms1_rt_window(
+    value: MS1RtWindowInput,
+) -> tuple[float, float] | None:
+    """Parse a symmetric or asymmetric ``before,after`` MS1 RT window.
+
+    Parameters
+    ----------
+    value : float, int, tuple[float, float], str, or None
+        ``None`` to omit, non-negative finite number ``W`` (symmetric
+        ``(W, W)`` seconds), 2-tuple ``(before, after)``, or string
+        ``"W"`` / ``"before,after"`` (also accepting ``:`` or ``/``).
+        ``0`` or ``"0,0"`` parses to ``(0.0, 0.0)`` (disabled).
+
+    Returns
+    -------
+    tuple of (float, float) or None
+        Normalized ``(before_sec, after_sec)`` pair, or ``None``.
+
+    Raises
+    ------
+    ValueError
+        If ``value`` is negative, boolean, non-finite, or malformed.
+    """
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        raise ValueError(
+            f"rt_window_sec must be >= 0 or 'before,after', got {value!r}"
+        )
+    if isinstance(value, (int, float)):
+        num = _normalize_rt_float(float(value), value)
+        return (num, num)
+    if isinstance(value, str):
+        raw = value.strip()
+        if not raw:
+            raise ValueError(f"rt_window_sec must not be empty, got {value!r}")
+        parts = [part.strip() for part in _MS1_PAIR_SPLIT_RE.split(raw)]
+        if len(parts) not in (1, 2) or any(not part for part in parts):
+            raise ValueError(
+                "rt_window_sec must be a non-negative number or "
+                f"'before,after' pair, got {value!r}"
+            )
+        vals: list[float] = []
+        for part in parts:
+            try:
+                parsed = float(part)
+            except ValueError as exc:
+                raise ValueError(
+                    "rt_window_sec must be a non-negative number or "
+                    f"'before,after' pair, got {value!r}"
+                ) from exc
+            vals.append(_normalize_rt_float(parsed, value))
+        return (vals[0], vals[0]) if len(vals) == 1 else (vals[0], vals[1])
+    if isinstance(value, tuple) and len(value) == 2:
+        before, after = value
+        if (
+            isinstance(before, bool)
+            or isinstance(after, bool)
+            or not isinstance(before, (int, float))
+            or not isinstance(after, (int, float))
+        ):
+            raise ValueError(
+                "rt_window_sec pair must contain finite numbers >= 0, "
+                f"got {value!r}"
+            )
+        return (
+            _normalize_rt_float(float(before), value),
+            _normalize_rt_float(float(after), value),
+        )
+    raise ValueError(
+        "rt_window_sec must be a non-negative number, (before, after) "
+        f"tuple, 'before,after' string, or None, got {value!r}"
+    )
+
+
+def _format_rt_scalar(val: float) -> str:
+    clean = 0.0 if val == 0.0 else float(val)
+    if clean.is_integer() and abs(clean) < 1e15:
+        return str(int(clean))
+    return repr(clean)
+
+
+def format_ms1_flanking_scans_provenance(pair: tuple[int, int]) -> int | str:
+    """Format a normalized MS1 scan pair for mzPeak provenance."""
+    before, after = parse_ms1_flanking_scans(pair)
+    return before if before == after else f"{before},{after}"
+
+
+def format_ms1_rt_window_provenance(
+    pair: tuple[float, float],
+) -> float | str:
+    """Format a normalized MS1 RT pair (seconds) for mzPeak metadata."""
+    parsed = parse_ms1_rt_window(pair)
+    assert parsed is not None
+    before, after = parsed
+    if before == after:
+        return float(before)
+    return f"{_format_rt_scalar(before)},{_format_rt_scalar(after)}"
+
+
 @dataclass(frozen=True)
 class MS1SelectionConfig:
-    """Configuration controlling flanking MS1 spectrum extraction.
+    """Configuration controlling symmetric or asymmetric MS1 extraction.
 
     Attributes
     ----------
-    flanking_scans : int, default=0
-        Maximum number of flanking MS1 spectra selected on each side
-        (before and after) of every target MS2 spectrum. Set to ``0``
-        to disable scan-count selection.
-    rt_window_sec : float or None, default=None
-        Retention-time half-window in seconds around each target MS2
-        spectrum. When both ``flanking_scans > 0`` and
-        ``rt_window_sec`` are specified, both constraints apply
-        (intersection: up to ``flanking_scans`` per side within
-        ``+/-rt_window_sec``).
+    flanking_scans : int, tuple[int, int], or str, default=0
+        Maximum MS1 spectra selected before and after each target MS2:
+        non-negative integer ``N`` (symmetric ``(N, N)``), ``(before,
+        after)`` tuple, or ``"before,after"`` string (e.g., ``"1,0"``
+        for parent MS1 only; ``0`` or ``"0,0"`` disables count
+        selection). Normalized to ``tuple[int, int]``.
+    rt_window_sec : float, int, tuple, str, or None, default=None
+        Retention-time window in seconds before and after each target
+        MS2: non-negative number ``W`` (symmetric ``(W, W)``),
+        ``(before, after)`` tuple, ``"before,after"`` string, or
+        ``None`` / ``0`` / ``"0,0"`` to disable. When both axes are
+        active, constraints intersect per side. Normalized to
+        ``tuple[float, float] | None``.
     """
 
-    flanking_scans: int = 0
-    rt_window_sec: float | None = None
+    flanking_scans: MS1FlankingInput = 0
+    rt_window_sec: MS1RtWindowInput = None
 
     def __post_init__(self) -> None:
-        if self.flanking_scans < 0:
-            raise ValueError(
-                f"flanking_scans must be >= 0, got {self.flanking_scans}"
-            )
-        if self.rt_window_sec is not None and self.rt_window_sec <= 0:
-            raise ValueError(
-                f"rt_window_sec must be > 0 when set, got {self.rt_window_sec}"
-            )
+        flank_pair = parse_ms1_flanking_scans(self.flanking_scans)
+        rt_parsed = parse_ms1_rt_window(self.rt_window_sec)
+        rt_pair = (
+            None
+            if rt_parsed is None
+            or (rt_parsed[0] == 0.0 and rt_parsed[1] == 0.0)
+            else rt_parsed
+        )
+        scans_active = flank_pair[0] > 0 or flank_pair[1] > 0
+        if scans_active and rt_pair is not None:
+            before_ok = flank_pair[0] > 0 and rt_pair[0] > 0.0
+            after_ok = flank_pair[1] > 0 and rt_pair[1] > 0.0
+            if not before_ok and not after_ok:
+                raise ValueError(
+                    "flanking_scans and rt_window_sec have no overlapping "
+                    f"active side: flanking_scans={flank_pair}, "
+                    f"rt_window_sec={rt_pair}"
+                )
+        object.__setattr__(self, "flanking_scans", flank_pair)
+        object.__setattr__(self, "rt_window_sec", rt_pair)
+
+    @property
+    def flanking_pair(self) -> tuple[int, int]:
+        """Return normalized ``(before, after)`` MS1 scan counts."""
+        assert isinstance(self.flanking_scans, tuple)
+        return self.flanking_scans
+
+    @property
+    def flanking_before(self) -> int:
+        """Return maximum preceding MS1 scan count."""
+        return self.flanking_pair[0]
+
+    @property
+    def flanking_after(self) -> int:
+        """Return maximum following MS1 scan count."""
+        return self.flanking_pair[1]
+
+    @property
+    def rt_window_pair(self) -> tuple[float, float] | None:
+        """Return normalized ``(before_sec, after_sec)`` RT window."""
+        assert self.rt_window_sec is None or isinstance(
+            self.rt_window_sec, tuple
+        )
+        return self.rt_window_sec
+
+    @property
+    def rt_window_before_sec(self) -> float | None:
+        """Return preceding RT half-window in seconds, if RT active."""
+        pair = self.rt_window_pair
+        return None if pair is None else pair[0]
+
+    @property
+    def rt_window_after_sec(self) -> float | None:
+        """Return following RT half-window in seconds, if RT active."""
+        pair = self.rt_window_pair
+        return None if pair is None else pair[1]
+
+    @property
+    def scans_active(self) -> bool:
+        """Return True if scan-count selection is active on any side."""
+        before, after = self.flanking_pair
+        return before > 0 or after > 0
+
+    @property
+    def rt_active(self) -> bool:
+        """Return True if RT-window selection is active on any side."""
+        return self.rt_window_pair is not None
+
+    @property
+    def before_enabled(self) -> bool:
+        """Return True if preceding/parent MS1 selection is active."""
+        rt_pair = self.rt_window_pair
+        if self.scans_active and rt_pair is not None:
+            return self.flanking_before > 0 and rt_pair[0] > 0.0
+        if self.scans_active:
+            return self.flanking_before > 0
+        if rt_pair is not None:
+            return rt_pair[0] > 0.0
+        return False
+
+    @property
+    def after_enabled(self) -> bool:
+        """Return True if following MS1 selection is active."""
+        rt_pair = self.rt_window_pair
+        if self.scans_active and rt_pair is not None:
+            return self.flanking_after > 0 and rt_pair[1] > 0.0
+        if self.scans_active:
+            return self.flanking_after > 0
+        if rt_pair is not None:
+            return rt_pair[1] > 0.0
+        return False
 
     @property
     def enabled(self) -> bool:
         """Return True if any MS1 extraction criterion is active."""
-        return self.flanking_scans > 0 or self.rt_window_sec is not None
+        return self.before_enabled or self.after_enabled
+
+    @property
+    def effective_flanking_before(self) -> int | None:
+        """Return effective preceding MS1 cap (``None`` = uncapped)."""
+        if not self.before_enabled:
+            return 0
+        return self.flanking_before if self.scans_active else None
+
+    @property
+    def effective_flanking_after(self) -> int | None:
+        """Return effective following MS1 cap (``None`` = uncapped)."""
+        if not self.after_enabled:
+            return 0
+        return self.flanking_after if self.scans_active else None
+
+    @property
+    def effective_rt_before_sec(self) -> float | None:
+        """Return effective preceding RT window in seconds, or None."""
+        if not self.before_enabled or self.rt_window_pair is None:
+            return None
+        return self.rt_window_pair[0]
+
+    @property
+    def effective_rt_after_sec(self) -> float | None:
+        """Return effective following RT window in seconds, or None."""
+        if not self.after_enabled or self.rt_window_pair is None:
+            return None
+        return self.rt_window_pair[1]
 
 
 @dataclass(frozen=True)
@@ -1237,82 +1527,106 @@ def _iter_indexed_mzml_slices(
 
             if cfg.enabled:
                 max_probes = max(256, n_total // 4)
-                max_flank = (
-                    cfg.flanking_scans if cfg.flanking_scans > 0 else None
-                )
-                rt_win = cfg.rt_window_sec
+                before_enabled = cfg.before_enabled
+                after_enabled = cfg.after_enabled
+                max_before = cfg.effective_flanking_before
+                max_after = cfg.effective_flanking_after
+                rt_before = cfg.effective_rt_before_sec
+                rt_after = cfg.effective_rt_after_sec
 
                 for ms2_pos in target_positions:
                     if len(header_cache) > max_probes:
                         return None
                     ms2_hdr = _get_header(ms2_pos)
                     ms2_rt = ms2_hdr.rt_sec
-                    rt_blocked = rt_win is not None and ms2_rt is None
 
-                    # Resolve parent MS1.
-                    parent_pos: int | None = None
-                    if ms2_hdr.precursor_ref is not None:
-                        ref_pos = id_to_pos.get(ms2_hdr.precursor_ref)
-                        if (
-                            ref_pos is not None
-                            and _get_header(ref_pos).ms_level == 1
-                        ):
-                            parent_pos = ref_pos
-
-                    # Walk backwards for flanking MS1 & parent fallback.
-                    taken_before = 0
-                    if not (rt_blocked and parent_pos is not None):
-                        for cand_pos in range(ms2_pos - 1, -1, -1):
-                            if len(header_cache) > max_probes:
-                                return None
-                            cand_hdr = _get_header(cand_pos)
-                            if cand_hdr.ms_level != 1:
-                                continue
-                            if parent_pos is None:
-                                parent_pos = cand_pos
-                            if rt_blocked:
-                                break
+                    if before_enabled:
+                        rt_before_blocked = (
+                            rt_before is not None and ms2_rt is None
+                        )
+                        parent_pos: int | None = None
+                        if ms2_hdr.precursor_ref is not None:
+                            ref_pos = id_to_pos.get(ms2_hdr.precursor_ref)
                             if (
-                                max_flank is not None
-                                and taken_before >= max_flank
+                                ref_pos is not None
+                                and _get_header(ref_pos).ms_level == 1
                             ):
-                                break
-                            if rt_win is not None:
-                                if ms2_rt is None or cand_hdr.rt_sec is None:
+                                parent_pos = ref_pos
+
+                        taken_before = 0
+                        if parent_pos is not None:
+                            selected_ms1.add(parent_pos)
+                            taken_before = 1
+
+                        need_back_walk = (parent_pos is None) or (
+                            not rt_before_blocked
+                            and (
+                                max_before is None or taken_before < max_before
+                            )
+                        )
+                        if need_back_walk:
+                            for cand_pos in range(ms2_pos - 1, -1, -1):
+                                if len(header_cache) > max_probes:
+                                    return None
+                                if cand_pos == parent_pos:
                                     continue
-                                if abs(ms2_rt - cand_hdr.rt_sec) > rt_win:
-                                    if cand_hdr.rt_sec < ms2_rt:
+                                cand_hdr = _get_header(cand_pos)
+                                if cand_hdr.ms_level != 1:
+                                    continue
+                                if parent_pos is None:
+                                    parent_pos = cand_pos
+                                    selected_ms1.add(cand_pos)
+                                    taken_before += 1
+                                    if rt_before_blocked or (
+                                        max_before is not None
+                                        and taken_before >= max_before
+                                    ):
                                         break
                                     continue
-                            selected_ms1.add(cand_pos)
-                            taken_before += 1
-                            if (
-                                max_flank is not None
-                                and taken_before >= max_flank
-                                and parent_pos is not None
-                            ):
-                                break
+                                if (
+                                    max_before is not None
+                                    and taken_before >= max_before
+                                ):
+                                    break
+                                if rt_before is not None:
+                                    if (
+                                        ms2_rt is None
+                                        or cand_hdr.rt_sec is None
+                                    ):
+                                        continue
+                                    if abs(ms2_rt - cand_hdr.rt_sec) > (
+                                        rt_before
+                                    ):
+                                        if cand_hdr.rt_sec < ms2_rt:
+                                            break
+                                        continue
+                                selected_ms1.add(cand_pos)
+                                taken_before += 1
+                                if (
+                                    max_before is not None
+                                    and taken_before >= max_before
+                                ):
+                                    break
 
-                    parent_map[ms2_pos] = parent_pos
-                    if parent_pos is not None:
-                        selected_ms1.add(parent_pos)
+                        parent_map[ms2_pos] = parent_pos
 
-                    # Walk forwards for following flanking MS1 scans.
-                    if rt_blocked:
+                    if not after_enabled:
+                        continue
+                    if rt_after is not None and ms2_rt is None:
                         continue
                     taken_after = 0
                     for cand_pos in range(ms2_pos + 1, n_total):
                         if len(header_cache) > max_probes:
                             return None
-                        if max_flank is not None and taken_after >= max_flank:
+                        if max_after is not None and taken_after >= max_after:
                             break
                         cand_hdr = _get_header(cand_pos)
                         if cand_hdr.ms_level != 1:
                             continue
-                        if rt_win is not None:
+                        if rt_after is not None:
                             if ms2_rt is None or cand_hdr.rt_sec is None:
                                 continue
-                            if abs(cand_hdr.rt_sec - ms2_rt) > rt_win:
+                            if abs(cand_hdr.rt_sec - ms2_rt) > rt_after:
                                 if cand_hdr.rt_sec > ms2_rt:
                                     break
                                 continue
@@ -1447,9 +1761,13 @@ def _iter_single_pass_streaming(
         psms_by_scan.setdefault(psm.scan, []).append(psm)
 
     matched_scans: set[int] = set()
-    max_flank = cfg.flanking_scans if cfg.flanking_scans > 0 else None
-    rt_win = cfg.rt_window_sec
-    min_keep = max(max_flank or 0, _MIN_MS1_LOOKBACK)
+    before_enabled = cfg.before_enabled
+    after_enabled = cfg.after_enabled
+    max_before = cfg.effective_flanking_before
+    max_after = cfg.effective_flanking_after
+    rt_before = cfg.effective_rt_before_sec
+    rt_after = cfg.effective_rt_after_sec
+    min_keep = max(max_before or 0, _MIN_MS1_LOOKBACK) if before_enabled else 0
 
     recent_ms1: deque[_BufferedMS1] = deque()
     active_after: list[_AfterWindow] = []
@@ -1495,10 +1813,10 @@ def _iter_single_pass_streaming(
         while len(recent_ms1) > min_keep:
             oldest = recent_ms1[0]
             if (
-                rt_win is not None
+                rt_before is not None
                 and current_rt is not None
                 and oldest.rt_sec is not None
-                and (current_rt - oldest.rt_sec) <= rt_win
+                and (current_rt - oldest.rt_sec) <= rt_before
             ):
                 break
             recent_ms1.popleft()
@@ -1528,11 +1846,11 @@ def _iter_single_pass_streaming(
                 if active_after:
                     still_active: list[_AfterWindow] = []
                     for win in active_after:
-                        if rt_win is not None:
+                        if rt_after is not None:
                             if win.target_rt is None or rt_sec is None:
                                 still_active.append(win)
                                 continue
-                            if abs(rt_sec - win.target_rt) <= rt_win:
+                            if abs(rt_sec - win.target_rt) <= rt_after:
                                 wanted_after = True
                                 if win.remaining_count is not None:
                                     win.remaining_count -= 1
@@ -1542,7 +1860,7 @@ def _iter_single_pass_streaming(
                                     still_active.append(win)
                             elif rt_sec <= win.target_rt:
                                 still_active.append(win)
-                            # rt_sec > target_rt + rt_win -> expired.
+                            # rt_sec > target_rt + rt_after -> expired.
                         else:
                             wanted_after = True
                             if win.remaining_count is not None:
@@ -1562,8 +1880,9 @@ def _iter_single_pass_streaming(
                 )
                 if wanted_after:
                     yield _emit_buffered_ms1(reader, entry)
-                recent_ms1.append(entry)
-                _prune_recent_ms1(rt_sec)
+                if before_enabled:
+                    recent_ms1.append(entry)
+                    _prune_recent_ms1(rt_sec)
 
                 if (
                     len(matched_scans) == len(psms_by_scan)
@@ -1594,7 +1913,7 @@ def _iter_single_pass_streaming(
             # Target MS2 matched! Flush required preceding MS1s first.
             ms2_rt = _extract_rt_seconds(spec, fmt)
             parent_entry: _BufferedMS1 | None = None
-            if cfg.enabled and recent_ms1:
+            if before_enabled and recent_ms1:
                 prec_ref = _extract_precursor_ref(spec, fmt)
                 if prec_ref is not None:
                     for item in reversed(recent_ms1):
@@ -1604,28 +1923,24 @@ def _iter_single_pass_streaming(
                 if parent_entry is None:
                     parent_entry = recent_ms1[-1]
 
-                to_emit: list[_BufferedMS1] = []
-                seen_pos: set[int] = set()
-                taken_before = 0
+                to_emit: list[_BufferedMS1] = [parent_entry]
+                seen_pos: set[int] = {parent_entry.file_pos}
+                taken_before = 1
                 for item in reversed(recent_ms1):
-                    if max_flank is not None and taken_before >= max_flank:
+                    if max_before is not None and taken_before >= max_before:
                         break
-                    if rt_win is not None:
+                    if item.file_pos in seen_pos:
+                        continue
+                    if rt_before is not None:
                         if ms2_rt is None or item.rt_sec is None:
                             continue
-                        if abs(ms2_rt - item.rt_sec) > rt_win:
+                        if abs(ms2_rt - item.rt_sec) > rt_before:
                             if item.rt_sec < ms2_rt:
                                 break
                             continue
                     to_emit.append(item)
                     seen_pos.add(item.file_pos)
                     taken_before += 1
-
-                if (
-                    parent_entry is not None
-                    and parent_entry.file_pos not in seen_pos
-                ):
-                    to_emit.append(parent_entry)
 
                 to_emit.sort(key=lambda e: e.file_pos)
                 for item in to_emit:
@@ -1666,9 +1981,9 @@ def _iter_single_pass_streaming(
                 out_idx += 1
 
             matched_scans.add(candidate_scan)
-            if cfg.enabled and (rt_win is None or ms2_rt is not None):
+            if after_enabled and (rt_after is None or ms2_rt is not None):
                 active_after.append(
-                    _AfterWindow(remaining_count=max_flank, target_rt=ms2_rt)
+                    _AfterWindow(remaining_count=max_after, target_rt=ms2_rt)
                 )
             elif len(matched_scans) == len(psms_by_scan) and not active_after:
                 break
@@ -1740,9 +2055,11 @@ def iter_run_spectra(
                 use_sparse_slice = unique_target_count <= max(
                     64, n_entries // 3
                 )
-            elif cfg.flanking_scans > 0:
+            elif cfg.scans_active:
                 est_probes = (
-                    unique_target_count * (2 * cfg.flanking_scans + 1) * 10
+                    unique_target_count
+                    * (cfg.flanking_before + cfg.flanking_after + 1)
+                    * 10
                 )
                 use_sparse_slice = est_probes <= max(256, n_entries // 4)
             else:

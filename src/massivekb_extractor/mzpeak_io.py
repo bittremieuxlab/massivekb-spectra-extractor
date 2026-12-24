@@ -21,8 +21,15 @@ import pyarrow.parquet as pq
 
 from massivekb_extractor import __version__
 from massivekb_extractor.ms_extract import (
+    MS1FlankingInput,
+    MS1RtWindowInput,
+    MS1SelectionConfig,
     SpectrumRecord,
     extract_scan_number_from_id,
+    format_ms1_flanking_scans_provenance,
+    format_ms1_rt_window_provenance,
+    parse_ms1_flanking_scans,
+    parse_ms1_rt_window,
 )
 from massivekb_extractor.mzpeak_schema import (
     CV_LIST,
@@ -1243,8 +1250,8 @@ def merge_mzpeak_files(
     output_path: str | Path,
     task_id: str = "unknown",
     run_id: str | None = None,
-    ms1_flanking_scans: int = 0,
-    ms1_rt_window_sec: float | None = None,
+    ms1_flanking_scans: MS1FlankingInput = 0,
+    ms1_rt_window_sec: MS1RtWindowInput = None,
     compression: str = "zstd",
     compression_level: int = 3,
     metadata_row_group_rows: int = _METADATA_ROW_GROUP_ROWS,
@@ -1267,9 +1274,9 @@ def merge_mzpeak_files(
         Destination multi-source ``.mzpeak`` ZIP64 archive path.
     task_id : str, default='unknown'
         MassIVE-KB task identifier for run metadata.
-    ms1_flanking_scans : int, default=0
+    ms1_flanking_scans : int, tuple[int, int], or str, default=0
         Recorded in ``data_processing_method_list`` provenance params.
-    ms1_rt_window_sec : float or None, default=None
+    ms1_rt_window_sec : float, int, tuple, str, or None, default=None
         Recorded in ``data_processing_method_list`` provenance params.
     compression : str, default='zstd'
         Inner Parquet compression codec.
@@ -1285,6 +1292,10 @@ def merge_mzpeak_files(
     int
         Total number of spectra written to the combined archive.
     """
+    ms1_cfg = MS1SelectionConfig(
+        flanking_scans=ms1_flanking_scans,
+        rt_window_sec=ms1_rt_window_sec,
+    )
     out_path = Path(output_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     effective_run_id = run_id or f"massivekb_{task_id}"
@@ -1615,15 +1626,19 @@ def merge_mzpeak_files(
             {
                 "name": "ms1_flanking_scans",
                 "accession": None,
-                "value": ms1_flanking_scans,
+                "value": format_ms1_flanking_scans_provenance(
+                    ms1_cfg.flanking_pair
+                ),
             },
         ]
-        if ms1_rt_window_sec is not None:
+        if ms1_cfg.rt_window_pair is not None:
             extra_dp.append(
                 {
                     "name": "ms1_rt_window_sec",
                     "accession": None,
-                    "value": ms1_rt_window_sec,
+                    "value": format_ms1_rt_window_provenance(
+                        ms1_cfg.rt_window_pair
+                    ),
                 }
             )
 
@@ -1653,10 +1668,12 @@ class MzPeakFileScan:
         True if at least one spectrum has ``ms_level == 1``.
     has_ms2 : bool
         True if at least one spectrum has ``ms_level >= 2``.
-    ms1_flanking_scans : int or None
-        Recorded ``ms1_flanking_scans`` provenance value, if present.
-    ms1_rt_window_sec : float or None
-        Recorded ``ms1_rt_window_sec`` provenance value, if present.
+    ms1_flanking_scans : tuple of (int, int) or None
+        Recorded ``ms1_flanking_scans`` ``(before, after)`` provenance,
+        if present.
+    ms1_rt_window_sec : tuple of (float, float) or None
+        Recorded ``ms1_rt_window_sec`` ``(before, after)`` provenance
+        in seconds, if present and active.
     indices : np.ndarray
         ``uint64[M]`` spectrum ``index`` values in archive row order.
     ms_levels : np.ndarray
@@ -1690,8 +1707,8 @@ class MzPeakFileScan:
     num_spectra: int
     has_ms1: bool
     has_ms2: bool
-    ms1_flanking_scans: int | None
-    ms1_rt_window_sec: float | None
+    ms1_flanking_scans: tuple[int, int] | None
+    ms1_rt_window_sec: tuple[float, float] | None
     indices: np.ndarray
     ms_levels: np.ndarray
     annotations: list[str | None]
@@ -1752,10 +1769,10 @@ class MzPeakSplitWriteStats:
 
 def _extract_ms1_window_params(
     index_doc: dict[str, Any],
-) -> tuple[int | None, float | None]:
-    """Read MS1 window provenance from ``mzpeak_index.json``."""
-    flanking: int | None = None
-    rt_window_sec: float | None = None
+) -> tuple[tuple[int, int] | None, tuple[float, float] | None]:
+    """Read scalar or ``before,after`` MS1 provenance from index."""
+    flanking: tuple[int, int] | None = None
+    rt_window_sec: tuple[float, float] | None = None
     dp_list = index_doc.get("metadata", {}).get(
         "data_processing_method_list", []
     )
@@ -1767,19 +1784,29 @@ def _extract_ms1_window_params(
                 if val is None or isinstance(val, bool):
                     continue
                 if name == "ms1_flanking_scans":
+                    if isinstance(val, float):
+                        if not (
+                            math.isfinite(val)
+                            and val.is_integer()
+                            and val >= 0
+                        ):
+                            continue
+                        val = int(val)
                     try:
-                        fval = float(val)
-                    except (TypeError, ValueError):
+                        flanking = parse_ms1_flanking_scans(val)
+                    except ValueError:
                         continue
-                    if math.isfinite(fval) and fval.is_integer() and fval >= 0:
-                        flanking = int(fval)
                 elif name == "ms1_rt_window_sec":
                     try:
-                        fval = float(val)
-                    except (TypeError, ValueError):
+                        parsed_rt = parse_ms1_rt_window(val)
+                    except ValueError:
                         continue
-                    if math.isfinite(fval) and fval > 0.0:
-                        rt_window_sec = fval
+                    if parsed_rt is not None and (
+                        parsed_rt[0] > 0.0 or parsed_rt[1] > 0.0
+                    ):
+                        rt_window_sec = parsed_rt
+                    else:
+                        rt_window_sec = None
     return flanking, rt_window_sec
 
 
@@ -2159,6 +2186,8 @@ def _lookup_uint64_indices(
 def _remap_nullable_precursor_index(
     arr: pa.Array,
     ctx: _FileSplitContext,
+    *,
+    allow_dropped: bool = False,
 ) -> pa.Array:
     """Remap nullable ``precursor_index`` without float64 coercion."""
     if len(arr) == 0:
@@ -2167,11 +2196,18 @@ def _remap_nullable_precursor_index(
         return arr
     if arr.null_count == 0:
         mapped = _lookup_uint64_indices(arr, ctx)
-        if bool(np.any(mapped < 0)):
-            raise ValueError(
-                "Kept MS2 references a dropped or missing precursor_index "
-                f"in split '{ctx.split_id}'"
-            )
+        missing = mapped < 0
+        if bool(np.any(missing)):
+            if not allow_dropped:
+                raise ValueError(
+                    "Kept MS2 references a dropped or missing "
+                    f"precursor_index in split '{ctx.split_id}'"
+                )
+            out = np.zeros(len(arr), dtype=np.uint64)
+            keep = ~missing
+            if bool(np.any(keep)):
+                out[keep] = mapped[keep].astype(np.uint64)
+            return pa.array(out, mask=missing, type=pa.uint64())
         return pa.array(mapped.astype(np.uint64), type=pa.uint64())
 
     valid_np = pc.call_function("is_valid", [arr]).to_numpy(
@@ -2179,14 +2215,23 @@ def _remap_nullable_precursor_index(
     )
     valid_vals = pc.call_function("filter", [arr, pa.array(valid_np)])
     mapped_valid = _lookup_uint64_indices(valid_vals, ctx)
-    if bool(np.any(mapped_valid < 0)):
+    missing_valid = mapped_valid < 0
+    if bool(np.any(missing_valid)) and not allow_dropped:
         raise ValueError(
             "Kept MS2 references a dropped or missing precursor_index "
             f"in split '{ctx.split_id}'"
         )
     out = np.zeros(len(arr), dtype=np.uint64)
-    out[valid_np] = mapped_valid.astype(np.uint64)
-    return pa.array(out, mask=~valid_np, type=pa.uint64())
+    final_valid = valid_np.copy()
+    valid_positions = np.flatnonzero(valid_np)
+    kept_mask = ~missing_valid
+    if bool(np.any(kept_mask)):
+        out[valid_positions[kept_mask]] = mapped_valid[kept_mask].astype(
+            np.uint64
+        )
+    if bool(np.any(missing_valid)):
+        final_valid[valid_positions[missing_valid]] = False
+    return pa.array(out, mask=~final_valid, type=pa.uint64())
 
 
 def _filter_batch_by_index(
@@ -2411,6 +2456,7 @@ def partition_mzpeak_files(
     task_id: str = "unknown",
     run_id_prefix: str | None = None,
     provenance_params: Sequence[dict[str, Any]] = (),
+    allow_dropped_precursor: Sequence[bool] | None = None,
     compression: str = "zstd",
     compression_level: int = 3,
     metadata_row_group_rows: int = _METADATA_ROW_GROUP_ROWS,
@@ -2443,6 +2489,10 @@ def partition_mzpeak_files(
         Prefix for ``metadata.run.id`` (``<prefix>_<split_name>``).
     provenance_params : sequence of dict, default=()
         Extra CV/user parameter dicts added to processing provenance.
+    allow_dropped_precursor : sequence of bool or None, default=None
+        Per-file flag allowing dropped ``precursor_index`` references
+        to be nullified instead of raising ``ValueError`` (e.g., when
+        before-side MS1 selection is explicitly disabled).
     compression : str, default='zstd'
         Inner Parquet compression codec.
     compression_level : int, default=3
@@ -2464,6 +2514,16 @@ def partition_mzpeak_files(
             f"input_paths ({len(input_paths)}) and split_masks "
             f"({len(split_masks)}) must have equal length"
         )
+    if allow_dropped_precursor is None:
+        drop_flags = [False] * len(input_paths)
+    else:
+        drop_flags = [bool(flag) for flag in allow_dropped_precursor]
+        if len(drop_flags) != len(input_paths):
+            raise ValueError(
+                f"input_paths ({len(input_paths)}) and "
+                f"allow_dropped_precursor ({len(drop_flags)}) must have "
+                "equal length"
+            )
     if not output_paths:
         return {}
 
@@ -2523,8 +2583,8 @@ def partition_mzpeak_files(
                         signal_row_group_points=signal_row_group_points,
                     )
 
-                for raw_path, mask in zip(
-                    input_paths, validated_masks, strict=True
+                for raw_path, mask, allow_drop in zip(
+                    input_paths, validated_masks, drop_flags, strict=True
                 ):
                     src_path = Path(raw_path)
                     with zipfile.ZipFile(src_path, "r") as zf:
@@ -2754,7 +2814,9 @@ def partition_mzpeak_files(
                                     cols[_PREC_SRC_COL] = new_src
                                     cols[_PREC_PRE_COL] = (
                                         _remap_nullable_precursor_index(
-                                            cols[_PREC_PRE_COL], ctx
+                                            cols[_PREC_PRE_COL],
+                                            ctx,
+                                            allow_dropped=allow_drop,
                                         )
                                     )
                                     cols[_PREC_ID_COL] = (
@@ -2792,7 +2854,9 @@ def partition_mzpeak_files(
                                     cols[_SEL_SRC_COL] = new_src
                                     cols[_SEL_PRE_COL] = (
                                         _remap_nullable_precursor_index(
-                                            cols[_SEL_PRE_COL], ctx
+                                            cols[_SEL_PRE_COL],
+                                            ctx,
+                                            allow_dropped=allow_drop,
                                         )
                                     )
                                     cols[_SEL_IDX_COL] = pa.array(

@@ -33,6 +33,8 @@ from massivekb_extractor.ms_extract import (
     TargetPSM,
     extract_run_spectra,
     iter_run_spectra,
+    parse_ms1_flanking_scans,
+    parse_ms1_rt_window,
 )
 from massivekb_extractor.mzpeak_io import (
     MzPeakBatchWriter,
@@ -93,6 +95,8 @@ __all__ = [
     "iter_run_spectra",
     "merge_mgf_files",
     "merge_mzpeak_files",
+    "parse_ms1_flanking_scans",
+    "parse_ms1_rt_window",
     "parse_split_ratios",
     "split_mzpeak_files",
     "to_proforma",

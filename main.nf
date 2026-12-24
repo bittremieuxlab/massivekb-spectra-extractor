@@ -26,8 +26,8 @@ def helpMessage() {
       --compression_level              Final merged Zstd compression level (default: 3)
 
     Flanking MS1 Selection:
-      --ms1_flanking_scans             Flanking MS1 scans per side of each MS2 (default: 0)
-      --ms1_rt_window                  RT half-window in seconds around each MS2 (default: null)
+      --ms1_flanking_scans             Flanking MS1 scans: N (symmetric), 'before,after' (e.g. '1,0' for parent MS1 only), or 0/'0,0' for MS2 only (default: 0)
+      --ms1_rt_window                  RT window in seconds: W (symmetric), 'before,after' (e.g. '30,0'), or null/0/'0,0' to disable (default: null)
 
     Metadata TSV Columns:
       --group_column                   Column with spectrum file paths (default: filename)

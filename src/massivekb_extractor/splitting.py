@@ -14,6 +14,16 @@ from typing import Any, Literal
 
 import numpy as np
 
+from massivekb_extractor.ms_extract import (
+    MS1FlankingInput,
+    MS1RtWindowInput,
+    MS1SelectionConfig,
+    format_ms1_flanking_scans_provenance,
+    format_ms1_rt_window_provenance,
+    parse_ms1_flanking_scans,
+    parse_ms1_rt_window,
+)
+
 SPLIT_NAMES: tuple[str, str, str] = ("train", "val", "test")
 
 EDGE_EDIT: int = 1
@@ -2828,8 +2838,8 @@ class _FileScanSummary:
 
     num_spectra: int
     has_ms1: bool
-    ms1_flanking_scans: int | None
-    ms1_rt_window_sec: float | None
+    ms1_flanking_scans: tuple[int, int] | None
+    ms1_rt_window_sec: tuple[float, float] | None
     indices: np.ndarray | None
     ms_levels: np.ndarray
     source_file_codes: np.ndarray
@@ -2844,51 +2854,38 @@ class _FileScanSummary:
 
 
 def _validate_ms1_window_args(
-    ms1_flanking_scans: int | None,
-    ms1_rt_window_sec: float | None,
-) -> None:
+    ms1_flanking_scans: MS1FlankingInput | None,
+    ms1_rt_window_sec: MS1RtWindowInput,
+) -> MS1SelectionConfig | None:
     """Validate optional MS1 flanking window overrides."""
-    if ms1_flanking_scans is not None and (
-        isinstance(ms1_flanking_scans, bool)
-        or not isinstance(ms1_flanking_scans, int)
-        or ms1_flanking_scans < 0
-    ):
-        raise ValueError(
-            "ms1_flanking_scans must be a non-negative integer, "
-            f"got {ms1_flanking_scans!r}"
-        )
-    if ms1_rt_window_sec is not None and (
-        isinstance(ms1_rt_window_sec, bool)
-        or not math.isfinite(ms1_rt_window_sec)
-        or ms1_rt_window_sec <= 0.0
-    ):
-        raise ValueError(
-            "ms1_rt_window_sec must be a positive finite number, "
-            f"got {ms1_rt_window_sec!r}"
-        )
+    if ms1_flanking_scans is None and ms1_rt_window_sec is None:
+        return None
+    flank_pair = (
+        parse_ms1_flanking_scans(ms1_flanking_scans)
+        if ms1_flanking_scans is not None
+        else (0, 0)
+    )
+    rt_pair = parse_ms1_rt_window(ms1_rt_window_sec)
+    return MS1SelectionConfig(flanking_scans=flank_pair, rt_window_sec=rt_pair)
 
 
 def _resolve_file_ms1_window(
     file_state: _FileScanSummary,
-    ms1_flanking_scans: int | None,
-    ms1_rt_window_sec: float | None,
-) -> tuple[int, float | None, bool]:
-    """Return ``(flanking_scans, rt_window_sec, use_fallback)``."""
-    if ms1_flanking_scans is not None or ms1_rt_window_sec is not None:
-        return (
-            ms1_flanking_scans if ms1_flanking_scans is not None else 0,
-            ms1_rt_window_sec,
-            False,
-        )
+    override_cfg: MS1SelectionConfig | None,
+) -> tuple[MS1SelectionConfig, bool]:
+    """Return ``(ms1_config, use_fallback)`` for one input archive."""
+    if override_cfg is not None:
+        return override_cfg, False
     auto_flank = file_state.ms1_flanking_scans
     auto_rt = file_state.ms1_rt_window_sec
-    if (auto_flank is not None and auto_flank > 0) or auto_rt is not None:
-        return (
-            auto_flank if auto_flank is not None else 0,
-            auto_rt,
-            False,
+    if auto_flank is not None or auto_rt is not None:
+        auto_cfg = MS1SelectionConfig(
+            flanking_scans=auto_flank if auto_flank is not None else (0, 0),
+            rt_window_sec=auto_rt,
         )
-    return 0, None, True
+        if auto_cfg.enabled:
+            return auto_cfg, False
+    return MS1SelectionConfig(), True
 
 
 def _group_sorted_runs(
@@ -2911,27 +2908,21 @@ def _mark_parent_ms1_for_file(
     file_state: _FileScanSummary,
     ms2_splits: np.ndarray,
     split_mask: np.ndarray,
-) -> None:
-    """Set split bits on direct parent MS1 scans without a full dict."""
+) -> np.ndarray:
+    """Mark direct parent MS1 scans and return parent row positions."""
     ms2_pos = file_state.ms2_positions
+    parent_by_ms2 = np.full(len(ms2_pos), -1, dtype=np.int64)
     if len(ms2_pos) == 0:
-        return
+        return parent_by_ms2
 
     if file_state.precursor_pos is not None:
         prec_pos_arr = file_state.precursor_pos[ms2_pos]
-        valid = prec_pos_arr >= 0
+        valid = (prec_pos_arr >= 0) & (prec_pos_arr < file_state.num_spectra)
         if not np.any(valid):
-            return
+            return parent_by_ms2
         p_pos = prec_pos_arr[valid]
         s_val = ms2_splits[valid]
         src_pos = ms2_pos[valid]
-        in_range = p_pos < file_state.num_spectra
-        if not np.all(in_range):
-            p_pos = p_pos[in_range]
-            s_val = s_val[in_range]
-            src_pos = src_pos[in_range]
-        if len(p_pos) == 0:
-            return
         bad_lv = file_state.ms_levels[p_pos] != 1
         if np.any(bad_lv):
             bi = int(np.flatnonzero(bad_lv)[0])
@@ -2940,33 +2931,36 @@ def _mark_parent_ms1_for_file(
                 f"Precursor link {int(src_pos[bi])} -> {bp} targets non-MS1 "
                 f"spectrum (ms_level={int(file_state.ms_levels[bp])})"
             )
+        parent_by_ms2[valid] = p_pos
         np.bitwise_or.at(
             split_mask, p_pos, np.uint8(1) << s_val.astype(np.uint8)
         )
-        return
+        return parent_by_ms2
 
     p_src = file_state.precursor_src_indices
     p_tgt = file_state.precursor_target_indices
     indices = file_state.indices
     if len(p_src) == 0 or indices is None or len(indices) == 0:
-        return
+        return parent_by_ms2
 
     ms2_src = indices[ms2_pos]
     ins = np.searchsorted(p_src, ms2_src)
     safe_ins = np.minimum(ins, len(p_src) - 1)
     matched = (ins < len(p_src)) & (p_src[safe_ins] == ms2_src)
     if not np.any(matched):
-        return
+        return parent_by_ms2
 
-    m_src = ms2_src[matched]
-    m_tgt = p_tgt[ins[matched]]
-    m_split = ms2_splits[matched]
+    m_idx = np.flatnonzero(matched)
+    m_src = ms2_src[m_idx]
+    m_tgt = p_tgt[ins[m_idx]]
+    m_split = ms2_splits[m_idx]
 
     if len(indices) <= 1 or bool(np.all(indices[:-1] < indices[1:])):
         t_ins = np.searchsorted(indices, m_tgt)
         safe_t = np.minimum(t_ins, len(indices) - 1)
         t_ok = (t_ins < len(indices)) & (indices[safe_t] == m_tgt)
         prec_pos_m = t_ins[t_ok]
+        m_idx_ok = m_idx[t_ok]
         m_src_ok = m_src[t_ok]
         m_tgt_ok = m_tgt[t_ok]
         m_split_ok = m_split[t_ok]
@@ -2975,25 +2969,32 @@ def _mark_parent_ms1_for_file(
             int(src_i): pos for pos, src_i in enumerate(indices.tolist())
         }
         keep_pos: list[int] = []
+        keep_ms2_i: list[int] = []
         keep_src: list[int] = []
         keep_tgt: list[int] = []
         keep_sp: list[int] = []
-        for s_i, t_i, sp in zip(
-            m_src.tolist(), m_tgt.tolist(), m_split.tolist(), strict=True
+        for ms2_i, s_i, t_i, sp in zip(
+            m_idx.tolist(),
+            m_src.tolist(),
+            m_tgt.tolist(),
+            m_split.tolist(),
+            strict=True,
         ):
             pos = idx_to_pos.get(t_i)
             if pos is not None:
                 keep_pos.append(pos)
+                keep_ms2_i.append(ms2_i)
                 keep_src.append(s_i)
                 keep_tgt.append(t_i)
                 keep_sp.append(sp)
         prec_pos_m = np.asarray(keep_pos, dtype=np.int64)
+        m_idx_ok = np.asarray(keep_ms2_i, dtype=np.int64)
         m_src_ok = np.asarray(keep_src, dtype=np.uint64)
         m_tgt_ok = np.asarray(keep_tgt, dtype=np.uint64)
         m_split_ok = np.asarray(keep_sp, dtype=np.int8)
 
     if len(prec_pos_m) == 0:
-        return
+        return parent_by_ms2
     bad_lv = file_state.ms_levels[prec_pos_m] != 1
     if np.any(bad_lv):
         bi = int(np.flatnonzero(bad_lv)[0])
@@ -3003,9 +3004,11 @@ def _mark_parent_ms1_for_file(
             f"targets non-MS1 spectrum "
             f"(ms_level={int(file_state.ms_levels[bp])})"
         )
+    parent_by_ms2[m_idx_ok] = prec_pos_m
     np.bitwise_or.at(
         split_mask, prec_pos_m, np.uint8(1) << m_split_ok.astype(np.uint8)
     )
+    return parent_by_ms2
 
 
 def _mark_flanking_ms1_for_file(
@@ -3013,20 +3016,54 @@ def _mark_flanking_ms1_for_file(
     ms2_splits: np.ndarray,
     split_mask: np.ndarray,
     *,
-    flanking_scans: int,
-    rt_window_sec: float | None,
+    ms1_config: MS1SelectionConfig,
     use_fallback: bool,
-) -> None:
-    """Set split bits on parent and flanking MS1 scans for one file."""
-    _mark_parent_ms1_for_file(file_state, ms2_splits, split_mask)
+) -> bool:
+    """Mark parent/flanking MS1 scans; return drop-precursor flag."""
+    if use_fallback:
+        _mark_parent_ms1_for_file(file_state, ms2_splits, split_mask)
+        ms1_pos = np.flatnonzero(file_state.ms_levels == 1).astype(np.int64)
+        ms2_pos = file_state.ms2_positions
+        if len(ms1_pos) == 0 or len(ms2_pos) == 0:
+            return False
+        sf_codes = file_state.source_file_codes
+        ms1_ord, ms1_uniq, ms1_starts, ms1_ends = _group_sorted_runs(
+            sf_codes[ms1_pos]
+        )
+        ms1_pos_s = ms1_pos[ms1_ord]
+        ms2_ord, ms2_uniq, ms2_starts, ms2_ends = _group_sorted_runs(
+            sf_codes[ms2_pos]
+        )
+        ms2_splits_s = ms2_splits[ms2_ord]
+        m_idx = np.searchsorted(ms1_uniq, ms2_uniq)
+        for g in range(len(ms2_uniq)):
+            mi = int(m_idx[g])
+            if mi >= len(ms1_uniq) or ms1_uniq[mi] != ms2_uniq[g]:
+                continue
+            ms1_arr = ms1_pos_s[int(ms1_starts[mi]) : int(ms1_ends[mi])]
+            sp_slice = ms2_splits_s[int(ms2_starts[g]) : int(ms2_ends[g])]
+            or_mask = 0
+            for s_val in (0, 1, 2):
+                if bool(np.any(sp_slice == s_val)):
+                    or_mask |= 1 << s_val
+            split_mask[ms1_arr] |= np.uint8(or_mask)
+        return False
 
-    if not use_fallback and flanking_scans == 0 and rt_window_sec is None:
-        return
+    if not ms1_config.enabled:
+        return True
+
+    before_enabled = ms1_config.before_enabled
+    after_enabled = ms1_config.after_enabled
+    parent_by_ms2 = (
+        _mark_parent_ms1_for_file(file_state, ms2_splits, split_mask)
+        if before_enabled
+        else None
+    )
 
     ms1_pos = np.flatnonzero(file_state.ms_levels == 1).astype(np.int64)
     ms2_pos = file_state.ms2_positions
     if len(ms1_pos) == 0 or len(ms2_pos) == 0:
-        return
+        return not before_enabled
 
     sf_codes = file_state.source_file_codes
     ms1_ord, ms1_uniq, ms1_starts, ms1_ends = _group_sorted_runs(
@@ -3039,10 +3076,21 @@ def _mark_flanking_ms1_for_file(
     )
     ms2_pos_s = ms2_pos[ms2_ord]
     ms2_splits_s = ms2_splits[ms2_ord]
+    parent_pos_s = (
+        parent_by_ms2[ms2_ord] if parent_by_ms2 is not None else None
+    )
 
     m_idx = np.searchsorted(ms1_uniq, ms2_uniq)
-    max_flank = flanking_scans if flanking_scans > 0 else None
-    rt_win_min = (rt_window_sec / 60.0) + 1e-12 if rt_window_sec else None
+    max_before = ms1_config.effective_flanking_before
+    max_after = ms1_config.effective_flanking_after
+    rt_before_sec = ms1_config.effective_rt_before_sec
+    rt_after_sec = ms1_config.effective_rt_after_sec
+    rt_before_min = (
+        (rt_before_sec / 60.0) + 1e-12 if rt_before_sec is not None else None
+    )
+    rt_after_min = (
+        (rt_after_sec / 60.0) + 1e-12 if rt_after_sec is not None else None
+    )
     times = file_state.times
 
     for g in range(len(ms2_uniq)):
@@ -3054,55 +3102,63 @@ def _mark_flanking_ms1_for_file(
         m2_hi = int(ms2_ends[g])
         m2_slice = ms2_pos_s[m2_lo:m2_hi]
         sp_slice = ms2_splits_s[m2_lo:m2_hi]
-
-        if use_fallback:
-            or_mask = 0
-            for s_val in (0, 1, 2):
-                if bool(np.any(sp_slice == s_val)):
-                    or_mask |= 1 << s_val
-            split_mask[ms1_arr] |= np.uint8(or_mask)
-            continue
+        par_slice = (
+            parent_pos_s[m2_lo:m2_hi] if parent_pos_s is not None else None
+        )
 
         ms2_ins = np.searchsorted(ms1_arr, m2_slice)
         for i in range(len(m2_slice)):
             ms2_p = int(m2_slice[i])
             ms2_rt = float(times[ms2_p])
-            if rt_win_min is not None and not math.isfinite(ms2_rt):
-                continue
             bit = np.uint8(1 << int(sp_slice[i]))
             ins = int(ms2_ins[i])
 
-            taken = 0
-            for k in range(ins - 1, -1, -1):
-                if max_flank is not None and taken >= max_flank:
-                    break
-                cand_p = int(ms1_arr[k])
-                if rt_win_min is not None:
-                    cand_rt = float(times[cand_p])
-                    if not math.isfinite(cand_rt):
-                        continue
-                    if abs(ms2_rt - cand_rt) > rt_win_min:
-                        if cand_rt < ms2_rt:
+            if before_enabled:
+                parent_p = int(par_slice[i]) if par_slice is not None else -1
+                if parent_p < 0 and ins > 0:
+                    parent_p = int(ms1_arr[ins - 1])
+                    split_mask[parent_p] |= bit
+                taken = 1 if parent_p >= 0 else 0
+                if (max_before is None or taken < max_before) and (
+                    rt_before_min is None or math.isfinite(ms2_rt)
+                ):
+                    for k in range(ins - 1, -1, -1):
+                        if max_before is not None and taken >= max_before:
                             break
-                        continue
-                split_mask[cand_p] |= bit
-                taken += 1
+                        cand_p = int(ms1_arr[k])
+                        if cand_p == parent_p:
+                            continue
+                        if rt_before_min is not None:
+                            cand_rt = float(times[cand_p])
+                            if not math.isfinite(cand_rt):
+                                continue
+                            if abs(ms2_rt - cand_rt) > rt_before_min:
+                                if cand_rt < ms2_rt:
+                                    break
+                                continue
+                        split_mask[cand_p] |= bit
+                        taken += 1
 
-            taken = 0
-            for k in range(ins, len(ms1_arr)):
-                if max_flank is not None and taken >= max_flank:
-                    break
-                cand_p = int(ms1_arr[k])
-                if rt_win_min is not None:
-                    cand_rt = float(times[cand_p])
-                    if not math.isfinite(cand_rt):
-                        continue
-                    if abs(cand_rt - ms2_rt) > rt_win_min:
-                        if cand_rt > ms2_rt:
-                            break
-                        continue
-                split_mask[cand_p] |= bit
-                taken += 1
+            if after_enabled and (
+                rt_after_min is None or math.isfinite(ms2_rt)
+            ):
+                taken = 0
+                for k in range(ins, len(ms1_arr)):
+                    if max_after is not None and taken >= max_after:
+                        break
+                    cand_p = int(ms1_arr[k])
+                    if rt_after_min is not None:
+                        cand_rt = float(times[cand_p])
+                        if not math.isfinite(cand_rt):
+                            continue
+                        if abs(cand_rt - ms2_rt) > rt_after_min:
+                            if cand_rt > ms2_rt:
+                                break
+                            continue
+                    split_mask[cand_p] |= bit
+                    taken += 1
+
+    return not before_enabled
 
 
 def _atomic_write_text(path: str | Path, content: str) -> None:
@@ -3126,8 +3182,8 @@ def split_mzpeak_files(
     *,
     config: SplitConfig | None = None,
     task_id: str = "unknown",
-    ms1_flanking_scans: int | None = None,
-    ms1_rt_window_sec: float | None = None,
+    ms1_flanking_scans: MS1FlankingInput | None = None,
+    ms1_rt_window_sec: MS1RtWindowInput = None,
     compression: str = "zstd",
     compression_level: int = 3,
     report_path: str | Path | None = None,
@@ -3155,12 +3211,15 @@ def split_mzpeak_files(
         Split configuration; defaults to ``SplitConfig()`` (80/10/10).
     task_id : str, default='unknown'
         MassIVE-KB task identifier recorded in archive provenance.
-    ms1_flanking_scans : int or None, default=None
-        Explicit flanking MS1 scan count override (``None`` auto-reads
-        from input ``mzpeak_index.json``).
-    ms1_rt_window_sec : float or None, default=None
-        Explicit flanking MS1 RT window override in seconds (``None``
-        auto-reads from input ``mzpeak_index.json``).
+    ms1_flanking_scans : int, tuple, str, or None, default=None
+        Explicit flanking MS1 scan override (``N`` or
+        ``"before,after"``; ``0`` / ``"0,0"`` strips all MS1s;
+        ``"1,0"`` keeps parent MS1 only; ``None`` auto-reads from
+        input ``mzpeak_index.json``).
+    ms1_rt_window_sec : float, int, tuple, str, or None, default=None
+        Explicit flanking MS1 RT window override in seconds (``W`` or
+        ``"before,after"``; ``None`` auto-reads from input
+        ``mzpeak_index.json``).
     compression : str, default='zstd'
         Inner Parquet compression codec.
     compression_level : int, default=3
@@ -3190,7 +3249,9 @@ def split_mzpeak_files(
     )
 
     cfg = config if config is not None else SplitConfig()
-    _validate_ms1_window_args(ms1_flanking_scans, ms1_rt_window_sec)
+    override_ms1_cfg = _validate_ms1_window_args(
+        ms1_flanking_scans, ms1_rt_window_sec
+    )
     prefix = output_prefix.strip()
     if not prefix:
         raise ValueError("output_prefix must not be empty")
@@ -3331,7 +3392,8 @@ def split_mzpeak_files(
     raw_split_mask = np.zeros(num_unique_raw, dtype=np.uint8)
     charge_hists: list[dict[int | str, int]] = [{}, {}, {}]
     split_masks: list[np.ndarray] = []
-    window_records: list[tuple[int, float | None]] = []
+    allow_dropped_by_file: list[bool] = []
+    window_records: list[MS1SelectionConfig] = []
     any_fallback = False
     unann_cursor = 0
 
@@ -3378,23 +3440,22 @@ def split_mzpeak_files(
                             charge_hists[s_idx].get(c_val, 0) + cnt
                         )
 
+        allow_drop = False
         if fs.has_ms1:
-            eff_flank, eff_rt, use_fb = _resolve_file_ms1_window(
-                fs, ms1_flanking_scans, ms1_rt_window_sec
-            )
+            eff_cfg, use_fb = _resolve_file_ms1_window(fs, override_ms1_cfg)
             if use_fb:
                 any_fallback = True
             else:
-                window_records.append((eff_flank, eff_rt))
-            _mark_flanking_ms1_for_file(
+                window_records.append(eff_cfg)
+            allow_drop = _mark_flanking_ms1_for_file(
                 fs,
                 ms2_splits,
                 mask,
-                flanking_scans=eff_flank,
-                rt_window_sec=eff_rt,
+                ms1_config=eff_cfg,
                 use_fallback=use_fb,
             )
         split_masks.append(mask)
+        allow_dropped_by_file.append(allow_drop)
 
     del file_states, pep_split_by_tmp
 
@@ -3431,29 +3492,31 @@ def split_mzpeak_files(
             "value": cfg.max_cluster_fraction,
         },
     ]
-    rec_flank: int | None = None
-    rec_rt: float | None = None
-    if ms1_flanking_scans is not None or ms1_rt_window_sec is not None:
-        rec_flank = ms1_flanking_scans if ms1_flanking_scans is not None else 0
-        rec_rt = ms1_rt_window_sec
+    rec_cfg: MS1SelectionConfig | None = None
+    if override_ms1_cfg is not None:
+        rec_cfg = override_ms1_cfg
     elif not any_fallback and len(set(window_records)) == 1:
-        rec_flank, rec_rt = window_records[0]
-    if rec_flank is not None:
+        rec_cfg = window_records[0]
+    if rec_cfg is not None:
         provenance_params.append(
             {
                 "name": "ms1_flanking_scans",
                 "accession": None,
-                "value": rec_flank,
+                "value": format_ms1_flanking_scans_provenance(
+                    rec_cfg.flanking_pair
+                ),
             }
         )
-    if rec_rt is not None:
-        provenance_params.append(
-            {
-                "name": "ms1_rt_window_sec",
-                "accession": None,
-                "value": rec_rt,
-            }
-        )
+        if rec_cfg.rt_window_pair is not None:
+            provenance_params.append(
+                {
+                    "name": "ms1_rt_window_sec",
+                    "accession": None,
+                    "value": format_ms1_rt_window_provenance(
+                        rec_cfg.rt_window_pair
+                    ),
+                }
+            )
 
     write_stats = partition_mzpeak_files(
         sorted_paths,
@@ -3463,6 +3526,7 @@ def split_mzpeak_files(
         task_id=task_id,
         run_id_prefix=prefix,
         provenance_params=provenance_params,
+        allow_dropped_precursor=allow_dropped_by_file,
         compression=compression,
         compression_level=compression_level,
         temp_dir=temp_dir,

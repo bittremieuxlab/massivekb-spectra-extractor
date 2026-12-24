@@ -38,7 +38,10 @@ process EXTRACT_RUN {
     def q_roots = ftp_roots.toString().replace("'", "'\"'\"'")
     def q_mirror = local_mirror_dir ? local_mirror_dir.toString().replace("'", "'\"'\"'") : ""
     def q_cache = download_cache_dir ? download_cache_dir.toString().replace("'", "'\"'\"'") : ""
-    def rt_arg = ms1_rt_window ? "--ms1-rt-window ${ms1_rt_window}" : ""
+    def q_flank = ms1_flanking_scans.toString().replace("'", "'\"'\"'")
+    def has_rt = ms1_rt_window != null && ms1_rt_window.toString() != ''
+    def q_rt = has_rt ? ms1_rt_window.toString().replace("'", "'\"'\"'") : ""
+    def rt_arg = has_rt ? "--ms1-rt-window '${q_rt}'" : ""
     def roots_arg = ftp_roots == '__AUTO__' ? "" : "--ftp-roots '${q_roots}'"
     def quirks_arg = massive_path_rewrites ? "" : "--no-massive-path-rewrites"
     def mirror_arg = local_mirror_dir ? "--local-mirror-dir '${q_mirror}'" : ""
@@ -56,7 +59,7 @@ process EXTRACT_RUN {
         --scan-column '${q_scol}' \
         ${ann_arg} \
         ${chg_arg} \
-        --ms1-flanking-scans ${ms1_flanking_scans} \
+        --ms1-flanking-scans '${q_flank}' \
         --task-id '${q_tid}' \
         --compression-level ${compression_level} \
         --ftp-host '${q_host}' \

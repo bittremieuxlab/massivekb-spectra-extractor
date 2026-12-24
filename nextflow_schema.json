@@ -68,16 +68,18 @@
       "description": "Control optional extraction of flanking MS1 scans around target MS2 spectra.",
       "properties": {
         "ms1_flanking_scans": {
-          "type": "integer",
+          "type": ["integer", "string"],
           "default": 0,
           "minimum": 0,
-          "description": "Maximum flanking MS1 scans selected on each side of every target MS2 (0 disables count-based selection)."
+          "pattern": "^\\s*\\d+(?:\\s*[,/:]\\s*\\d+)?\\s*$",
+          "description": "Flanking MS1 scans around each target MS2: non-negative integer N (symmetric N before & after), 'before,after' pair (e.g. '1,0' for parent MS1 only), or 0 / '0,0' for MS2 only (no MS1 unless --ms1_rt_window is set)."
         },
         "ms1_rt_window": {
-          "type": ["number", "null"],
+          "type": ["number", "string", "null"],
           "default": null,
-          "exclusiveMinimum": 0,
-          "description": "Retention-time half-window in seconds around each target MS2 (intersects with --ms1_flanking_scans when both are set)."
+          "minimum": 0,
+          "pattern": "^\\s*(?:\\d+(?:\\.\\d*)?|\\.\\d+)(?:[eE][+-]?\\d+)?(?:\\s*[,/:]\\s*(?:\\d+(?:\\.\\d*)?|\\.\\d+)(?:[eE][+-]?\\d+)?)?\\s*$",
+          "description": "Retention-time window in seconds around each target MS2: non-negative number W (symmetric +/-W s), 'before,after' pair (e.g. '30,0' for 30 s before only), or null / 0 / '0,0' to disable. Intersects per side with --ms1_flanking_scans when both are active."
         }
       }
     },

@@ -1049,3 +1049,266 @@ def test_nextflow_split_upfront_validation_errors(
     assert res.returncode != 0
     combined = res.stdout + res.stderr
     assert expected_msg in combined, combined
+
+
+def _read_nf_dp_params(archive: Path) -> dict[str, object]:
+    with zipfile.ZipFile(archive, "r") as zf:
+        idx = json.loads(zf.read("mzpeak_index.json").decode("utf-8"))
+    params: dict[str, object] = {}
+    for dp in idx["metadata"].get("data_processing_method_list", []):
+        for method in dp.get("methods", []):
+            for param in method.get("parameters", []):
+                name = param.get("name")
+                if name is not None and "value" in param:
+                    params[name] = param["value"]
+    return params
+
+
+def test_nextflow_asymmetric_ms1_parent_only_and_no_ms1(
+    tmp_path: Path,
+) -> None:
+    mirror = tmp_path / "mirror"
+    run_rel = "MSV000080001/peak/asym.mzML"
+    (mirror / run_rel).parent.mkdir(parents=True, exist_ok=True)
+    write_mzml(
+        mirror / run_rel,
+        [
+            SyntheticSpectrum(
+                "scan=1", 1, 10.0, mzs=(400.0,), intensities=(100.0,)
+            ),
+            SyntheticSpectrum(
+                "scan=2",
+                2,
+                12.0,
+                precursor_ref="scan=1",
+                precursor_mz=401.2,
+                precursor_charge=2,
+                mzs=(150.0,),
+                intensities=(50.0,),
+            ),
+            SyntheticSpectrum(
+                "scan=3", 1, 20.0, mzs=(410.0,), intensities=(110.0,)
+            ),
+        ],
+    )
+    tsv_path = tmp_path / "single.tsv"
+    with tsv_path.open("w", encoding="utf-8", newline="") as fh:
+        writer = csv.writer(fh, delimiter="\t")
+        writer.writerow(["filename", "scan", "annotation", "charge"])
+        writer.writerow([run_rel, "2", "ACDEFGHKMP", "2"])
+
+    # Run 1: parent-only MS1 via --ms1_flanking_scans 1,0.
+    r1_cwd = tmp_path / "nf_1_0"
+    r1_cwd.mkdir()
+    r1_out = r1_cwd / "results"
+    res1 = _run_nextflow(
+        r1_cwd,
+        "--task_id",
+        "asym10",
+        "--metadata_tsv",
+        str(tsv_path),
+        "--local_mirror_dir",
+        str(mirror),
+        "--ms1_flanking_scans",
+        "1,0",
+        "--outdir",
+        str(r1_out),
+    )
+    assert res1.returncode == 0, res1.stdout + res1.stderr
+    assert "1 before, 0 after scans" in res1.stdout
+    assert "1 MS2, 1 MS1" in res1.stdout
+    m1 = r1_out / "massivekb_asym10.mzpeak"
+    assert _read_nf_dp_params(m1)["ms1_flanking_scans"] == "1,0"
+    with zipfile.ZipFile(m1, "r") as zf:
+        st = pq.read_table(io.BytesIO(zf.read("spectra_metadata.parquet")))
+        pt = pq.read_table(
+            io.BytesIO(zf.read("spectra_metadata_precursors.parquet"))
+        )
+        assert st["opt_scan_number"].to_pylist() == [1, 2]
+        assert st["ms_level"].to_pylist() == [1, 2]
+        assert pt["precursor_index"].to_pylist() == [0]
+
+    # Run 2: explicit MS2-only (no MS1) via --ms1_flanking_scans 0,0.
+    r2_cwd = tmp_path / "nf_0_0"
+    r2_cwd.mkdir()
+    r2_out = r2_cwd / "results"
+    res2 = _run_nextflow(
+        r2_cwd,
+        "--task_id",
+        "asym00",
+        "--metadata_tsv",
+        str(tsv_path),
+        "--local_mirror_dir",
+        str(mirror),
+        "--ms1_flanking_scans",
+        "0,0",
+        "--outdir",
+        str(r2_out),
+    )
+    assert res2.returncode == 0, res2.stdout + res2.stderr
+    assert "disabled (MS2 only)" in res2.stdout
+    assert "1 MS2, 0 MS1" in res2.stdout
+    m2 = r2_out / "massivekb_asym00.mzpeak"
+    assert _read_nf_dp_params(m2)["ms1_flanking_scans"] == 0
+    with zipfile.ZipFile(m2, "r") as zf:
+        st = pq.read_table(io.BytesIO(zf.read("spectra_metadata.parquet")))
+        pt = pq.read_table(
+            io.BytesIO(zf.read("spectra_metadata_precursors.parquet"))
+        )
+        assert st["opt_scan_number"].to_pylist() == [2]
+        assert st["ms_level"].to_pylist() == [2]
+        assert pt["precursor_index"].to_pylist() == [None]
+
+    # Run 3: asymmetric RT-only window (15,0) with default scans=0.
+    r3_cwd = tmp_path / "nf_rt_15_0"
+    r3_cwd.mkdir()
+    r3_out = r3_cwd / "results"
+    res3 = _run_nextflow(
+        r3_cwd,
+        "--task_id",
+        "rt150",
+        "--metadata_tsv",
+        str(tsv_path),
+        "--local_mirror_dir",
+        str(mirror),
+        "--ms1_rt_window",
+        "15,0",
+        "--outdir",
+        str(r3_out),
+    )
+    assert res3.returncode == 0, res3.stdout + res3.stderr
+    assert "15 before, 0 after s" in res3.stdout
+    m3 = r3_out / "massivekb_rt150.mzpeak"
+    assert _read_nf_dp_params(m3)["ms1_rt_window_sec"] == "15,0"
+    with zipfile.ZipFile(m3, "r") as zf:
+        st = pq.read_table(io.BytesIO(zf.read("spectra_metadata.parquet")))
+        assert st["opt_scan_number"].to_pylist() == [1, 2]
+
+    # Run 4: dataset splitting with parent-only 1,0 MS1 flanking.
+    run_split_rel = "MSV000080001/peak/asym_split.mzML"
+    write_mzml(
+        mirror / run_split_rel,
+        [
+            SyntheticSpectrum(
+                "scan=1", 1, 10.0, mzs=(400.0,), intensities=(100.0,)
+            ),
+            SyntheticSpectrum(
+                "scan=2",
+                2,
+                11.0,
+                precursor_ref="scan=1",
+                precursor_mz=401.0,
+                precursor_charge=2,
+                mzs=(150.0,),
+                intensities=(50.0,),
+            ),
+            SyntheticSpectrum(
+                "scan=3",
+                2,
+                12.0,
+                precursor_ref="scan=1",
+                precursor_mz=402.0,
+                precursor_charge=2,
+                mzs=(160.0,),
+                intensities=(60.0,),
+            ),
+            SyntheticSpectrum(
+                "scan=4", 1, 20.0, mzs=(410.0,), intensities=(110.0,)
+            ),
+            SyntheticSpectrum(
+                "scan=5",
+                2,
+                21.0,
+                precursor_ref="scan=4",
+                precursor_mz=411.0,
+                precursor_charge=2,
+                mzs=(170.0,),
+                intensities=(70.0,),
+            ),
+            SyntheticSpectrum(
+                "scan=6",
+                2,
+                22.0,
+                precursor_ref="scan=4",
+                precursor_mz=412.0,
+                precursor_charge=2,
+                mzs=(180.0,),
+                intensities=(80.0,),
+            ),
+            SyntheticSpectrum(
+                "scan=7", 1, 30.0, mzs=(420.0,), intensities=(120.0,)
+            ),
+        ],
+    )
+    split_tsv = tmp_path / "split4.tsv"
+    with split_tsv.open("w", encoding="utf-8", newline="") as fh:
+        writer = csv.writer(fh, delimiter="\t")
+        writer.writerow(["filename", "scan", "annotation", "charge"])
+        writer.writerow([run_split_rel, "2", "ACDEFGHKMP", "2"])
+        writer.writerow([run_split_rel, "3", "VWYRSTGHAC", "2"])
+        writer.writerow([run_split_rel, "5", "KMPVWYRSAC", "2"])
+        writer.writerow([run_split_rel, "6", "YRSGHACVWY", "2"])
+
+    r4_cwd = tmp_path / "nf_split_1_0"
+    r4_cwd.mkdir()
+    r4_out = r4_cwd / "results"
+    res4 = _run_nextflow(
+        r4_cwd,
+        "--task_id",
+        "sp10",
+        "--metadata_tsv",
+        str(split_tsv),
+        "--local_mirror_dir",
+        str(mirror),
+        "--ms1_flanking_scans",
+        "1,0",
+        "--split_dataset",
+        "--val_size",
+        "1",
+        "--test_size",
+        "0",
+        "--outdir",
+        str(r4_out),
+    )
+    assert res4.returncode == 0, res4.stdout + res4.stderr
+    for sname in ("train", "val"):
+        sp_arch = r4_out / f"massivekb_sp10_{sname}.mzpeak"
+        assert _read_nf_dp_params(sp_arch)["ms1_flanking_scans"] == "1,0"
+        with zipfile.ZipFile(sp_arch, "r") as zf:
+            st = pq.read_table(io.BytesIO(zf.read("spectra_metadata.parquet")))
+            ms1_scans = [
+                sn
+                for lv, sn in zip(
+                    st["ms_level"].to_pylist(),
+                    st["opt_scan_number"].to_pylist(),
+                    strict=True,
+                )
+                if lv == 1
+            ]
+            assert 7 not in ms1_scans
+            assert len(ms1_scans) >= 1
+
+
+@pytest.mark.parametrize(
+    ("extra_args", "expected_msg"),
+    [
+        (["--ms1_flanking_scans=-1"], "--ms1_flanking_scans"),
+        (["--ms1_flanking_scans", "1,2,3"], "--ms1_flanking_scans"),
+        (["--ms1_flanking_scans", "1.5"], "--ms1_flanking_scans"),
+        (["--ms1_flanking_scans"], "--ms1_flanking_scans"),
+        (["--ms1_rt_window=-5,0"], "--ms1_rt_window"),
+        (
+            ["--ms1_flanking_scans", "2,0", "--ms1_rt_window", "0,30"],
+            "overlapping",
+        ),
+    ],
+)
+def test_nextflow_ms1_upfront_validation_errors(
+    tmp_path: Path,
+    extra_args: list[str],
+    expected_msg: str,
+) -> None:
+    res = _run_nextflow(tmp_path, "--task_id", "badms1", *extra_args)
+    assert res.returncode != 0
+    combined = res.stdout + res.stderr
+    assert expected_msg in combined, combined

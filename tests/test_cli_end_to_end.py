@@ -1089,3 +1089,207 @@ def test_split_spectra_cli_single_and_multi_input(tmp_path: Path) -> None:
         cwd=tmp_path,
     )
     assert bad_cli.returncode != 0
+
+
+def _read_cli_dp_params(archive: Path) -> dict[str, object]:
+    with zipfile.ZipFile(archive, "r") as zf:
+        idx = json.loads(zf.read("mzpeak_index.json").decode("utf-8"))
+    params: dict[str, object] = {}
+    for dp in idx["metadata"].get("data_processing_method_list", []):
+        for method in dp.get("methods", []):
+            for param in method.get("parameters", []):
+                name = param.get("name")
+                if name is not None and "value" in param:
+                    params[name] = param["value"]
+    return params
+
+
+def test_cli_asymmetric_ms1_flanking_and_no_ms1_roundtrip(
+    tmp_path: Path,
+) -> None:
+    mirror = tmp_path / "mirror"
+    run_rel = "MSV000080001/peak/run1.mzML"
+    (mirror / run_rel).parent.mkdir(parents=True, exist_ok=True)
+    write_mzml(
+        mirror / run_rel,
+        [
+            SyntheticSpectrum(
+                "scan=1", 1, 10.0, mzs=(400.0,), intensities=(100.0,)
+            ),
+            SyntheticSpectrum(
+                "scan=2",
+                2,
+                12.0,
+                precursor_ref="scan=1",
+                precursor_mz=401.2,
+                precursor_charge=2,
+                mzs=(150.0,),
+                intensities=(50.0,),
+            ),
+            SyntheticSpectrum(
+                "scan=3", 1, 20.0, mzs=(410.0,), intensities=(110.0,)
+            ),
+        ],
+    )
+    group_tsv = tmp_path / "batch.tsv"
+    with group_tsv.open("w", encoding="utf-8", newline="") as fh:
+        writer = csv.writer(fh, delimiter="\t")
+        writer.writerow(["filename", "scan", "annotation", "charge"])
+        writer.writerow([run_rel, "2", "PEPTIDE", "2"])
+
+    # 1) extract-run with 1,0 -> strictly parent MS1 + MS2.
+    out_1_0 = tmp_path / "ext_1_0.mzpeak"
+    stats_1_0 = tmp_path / "ext_1_0.stats.json"
+    res_1_0 = _run_cli(
+        "massivekb-extract-run",
+        str(group_tsv),
+        "--output",
+        str(out_1_0),
+        "--stats-output",
+        str(stats_1_0),
+        "--local-mirror-dir",
+        str(mirror),
+        "--ms1-flanking-scans",
+        "1,0",
+        "--task-id",
+        "cli_asym",
+        cwd=tmp_path,
+    )
+    assert res_1_0.returncode == 0, res_1_0.stderr
+    s_1_0 = json.loads(stats_1_0.read_text(encoding="utf-8"))
+    assert s_1_0["ms1_count"] == 1
+    assert s_1_0["ms2_count"] == 1
+
+    # 2) extract-run with 0,0 -> strictly 0 MS1 (MS2-only).
+    out_0_0 = tmp_path / "ext_0_0.mzpeak"
+    stats_0_0 = tmp_path / "ext_0_0.stats.json"
+    res_0_0 = _run_cli(
+        "massivekb-extract-run",
+        str(group_tsv),
+        "--output",
+        str(out_0_0),
+        "--stats-output",
+        str(stats_0_0),
+        "--local-mirror-dir",
+        str(mirror),
+        "--ms1-flanking-scans",
+        "0,0",
+        "--task-id",
+        "cli_asym",
+        cwd=tmp_path,
+    )
+    assert res_0_0.returncode == 0, res_0_0.stderr
+    s_0_0 = json.loads(stats_0_0.read_text(encoding="utf-8"))
+    assert s_0_0["ms1_count"] == 0
+    assert s_0_0["ms2_count"] == 1
+
+    # 3) extract-run with contradictory disjoint active sides -> exit 1.
+    res_bad = _run_cli(
+        "massivekb-extract-run",
+        str(group_tsv),
+        "--output",
+        str(tmp_path / "ext_bad.mzpeak"),
+        "--stats-output",
+        str(tmp_path / "ext_bad.stats.json"),
+        "--local-mirror-dir",
+        str(mirror),
+        "--ms1-flanking-scans",
+        "2,0",
+        "--ms1-rt-window",
+        "0,30",
+        "--task-id",
+        "cli_asym",
+        cwd=tmp_path,
+    )
+    assert res_bad.returncode == 1
+
+    # 4) merge-spectra records asymmetric strings in provenance.
+    merged = tmp_path / "merged_asym.mzpeak"
+    res_merge = _run_cli(
+        "massivekb-merge-spectra",
+        str(out_1_0),
+        "--output",
+        str(merged),
+        "--task-id",
+        "cli_asym",
+        "--ms1-flanking-scans",
+        "1,0",
+        "--ms1-rt-window",
+        "30,0",
+        cwd=tmp_path,
+    )
+    assert res_merge.returncode == 0, res_merge.stderr
+    dp_merge = _read_cli_dp_params(merged)
+    assert dp_merge["ms1_flanking_scans"] == "1,0"
+    assert dp_merge["ms1_rt_window_sec"] == "30,0"
+
+    # 5) split-spectra: 1,0 keeps parent MS1s; 0 and 0,0 strip all MS1s.
+    flank_in = _write_cli_split_mzpeak(
+        tmp_path / "split_in.mzpeak",
+        [
+            "AAAAAAAA",
+            "CCCCCCCC",
+            "DDDDDDDD",
+            "EEEEEEEE",
+            "FFFFFFFF",
+            "GGGGGGGG",
+        ],
+    )
+    out_sp_10 = tmp_path / "sp_10"
+    res_sp_10 = _run_cli(
+        "massivekb-split-spectra",
+        str(flank_in),
+        "--output-dir",
+        str(out_sp_10),
+        "--output-prefix",
+        "p10",
+        "--val-size",
+        "2",
+        "--test-size",
+        "0",
+        "--ms1-flanking-scans",
+        "1,0",
+        cwd=tmp_path,
+    )
+    assert res_sp_10.returncode == 0, res_sp_10.stderr
+    sp10_stats = json.loads(
+        (out_sp_10 / "split_stats.json").read_text(encoding="utf-8")
+    )
+    assert sp10_stats["splits"]["train"]["ms1_spectra_written"] > 0
+    assert sp10_stats["splits"]["val"]["ms1_spectra_written"] > 0
+    assert (
+        _read_cli_dp_params(out_sp_10 / "p10_train.mzpeak")[
+            "ms1_flanking_scans"
+        ]
+        == "1,0"
+    )
+
+    for tag, flag_val in (("zero", "0"), ("zero_pair", "0,0")):
+        out_sp_0 = tmp_path / f"sp_{tag}"
+        res_sp_0 = _run_cli(
+            "massivekb-split-spectra",
+            str(flank_in),
+            "--output-dir",
+            str(out_sp_0),
+            "--output-prefix",
+            f"p_{tag}",
+            "--val-size",
+            "2",
+            "--test-size",
+            "0",
+            "--ms1-flanking-scans",
+            flag_val,
+            cwd=tmp_path,
+        )
+        assert res_sp_0.returncode == 0, res_sp_0.stderr
+        sp0_stats = json.loads(
+            (out_sp_0 / "split_stats.json").read_text(encoding="utf-8")
+        )
+        assert sp0_stats["splits"]["train"]["ms1_spectra_written"] == 0
+        assert sp0_stats["splits"]["val"]["ms1_spectra_written"] == 0
+        assert (
+            _read_cli_dp_params(out_sp_0 / f"p_{tag}_train.mzpeak")[
+                "ms1_flanking_scans"
+            ]
+            == 0
+        )

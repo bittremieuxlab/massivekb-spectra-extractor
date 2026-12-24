@@ -9,6 +9,7 @@ import zipfile
 from collections.abc import Iterator
 from pathlib import Path
 
+import numpy as np
 import pyarrow.parquet as pq
 import pytest
 from conftest import make_test_record
@@ -18,6 +19,8 @@ from massivekb_extractor.mzpeak_io import (
     MzPeakBatchWriter,
     SourceFileMetadata,
     merge_mzpeak_files,
+    partition_mzpeak_files,
+    scan_mzpeak_metadata,
     write_mzpeak_file,
 )
 
@@ -815,3 +818,192 @@ def test_selected_ion_clamps_non_finite_and_out_of_range_values(
         assert sel["charge_state"].to_pylist() == [None]
         assert sel["peak_intensity"].to_pylist()[0] is not None
         assert sel["peak_intensity"].to_pylist()[0] < float("inf")
+
+
+def _read_dp_params_io(index_doc: dict) -> dict[str, object]:
+    params: dict[str, object] = {}
+    for dp in index_doc["metadata"].get("data_processing_method_list", []):
+        for method in dp.get("methods", []):
+            for param in method.get("parameters", []):
+                name = param.get("name")
+                if name is not None and "value" in param:
+                    params[name] = param["value"]
+    return params
+
+
+def test_merge_and_scan_ms1_window_provenance_scalar_and_asymmetric(
+    tmp_path: Path,
+) -> None:
+    src = tmp_path / "src.mzpeak"
+    write_mzpeak_file(
+        [
+            make_test_record(
+                spectrum_index=0,
+                dataset_id="MSV000080001",
+                run_id="MSV000080001/peak/r1.mzML",
+                source_file="r1.mzML",
+                scan_number=1,
+                ms_level=1,
+                rt_sec=10.0,
+                representation="profile",
+                mzs=[400.0],
+                intensities=[100.0],
+            ),
+            make_test_record(
+                spectrum_index=1,
+                dataset_id="MSV000080001",
+                run_id="MSV000080001/peak/r1.mzML",
+                source_file="r1.mzML",
+                scan_number=2,
+                ms_level=2,
+                rt_sec=12.0,
+                precursor_spectrum_index=0,
+                precursor_mz=400.5,
+                precursor_charge=2,
+                annotation="PEPTIDE",
+            ),
+        ],
+        src,
+        source_file=SourceFileMetadata(
+            name="r1.mzML",
+            location="file:///r1",
+            run_id="MSV000080001/peak/r1.mzML",
+            file_format="mzml",
+        ),
+        run_name="r1",
+    )
+
+    sym_out = tmp_path / "sym.mzpeak"
+    merge_mzpeak_files(
+        [src],
+        sym_out,
+        task_id="sym",
+        ms1_flanking_scans=1,
+        ms1_rt_window_sec=30.0,
+    )
+    idx_sym, zf_sym = _verify_archive_container(sym_out)
+    with zf_sym:
+        dp_sym = _read_dp_params_io(idx_sym)
+        assert dp_sym["ms1_flanking_scans"] == 1
+        assert type(dp_sym["ms1_flanking_scans"]) is int
+        assert dp_sym["ms1_rt_window_sec"] == 30.0
+        assert type(dp_sym["ms1_rt_window_sec"]) is float
+    scan_sym = scan_mzpeak_metadata(sym_out)
+    assert scan_sym.ms1_flanking_scans == (1, 1)
+    assert scan_sym.ms1_rt_window_sec == (30.0, 30.0)
+
+    asym_out = tmp_path / "asym.mzpeak"
+    merge_mzpeak_files(
+        [src],
+        asym_out,
+        task_id="asym",
+        ms1_flanking_scans="1,0",
+        ms1_rt_window_sec="30,0",
+    )
+    idx_asym, zf_asym = _verify_archive_container(asym_out)
+    with zf_asym:
+        dp_asym = _read_dp_params_io(idx_asym)
+        assert dp_asym["ms1_flanking_scans"] == "1,0"
+        assert dp_asym["ms1_rt_window_sec"] == "30,0"
+    scan_asym = scan_mzpeak_metadata(asym_out)
+    assert scan_asym.ms1_flanking_scans == (1, 0)
+    assert scan_asym.ms1_rt_window_sec == (30.0, 0.0)
+
+    off_out = tmp_path / "off.mzpeak"
+    merge_mzpeak_files(
+        [src],
+        off_out,
+        task_id="off",
+        ms1_flanking_scans="0,0",
+        ms1_rt_window_sec="0,0",
+    )
+    idx_off, zf_off = _verify_archive_container(off_out)
+    with zf_off:
+        dp_off = _read_dp_params_io(idx_off)
+        assert dp_off["ms1_flanking_scans"] == 0
+        assert type(dp_off["ms1_flanking_scans"]) is int
+        assert "ms1_rt_window_sec" not in dp_off
+    scan_off = scan_mzpeak_metadata(off_out)
+    assert scan_off.ms1_flanking_scans == (0, 0)
+    assert scan_off.ms1_rt_window_sec is None
+
+
+def test_partition_mzpeak_allow_dropped_precursor_nullifies_or_raises(
+    tmp_path: Path,
+) -> None:
+    src = tmp_path / "drop_prec.mzpeak"
+    write_mzpeak_file(
+        [
+            make_test_record(
+                spectrum_index=0,
+                dataset_id="MSV000080001",
+                run_id="MSV000080001/peak/r1.mzML",
+                source_file="r1.mzML",
+                scan_number=1,
+                ms_level=1,
+                rt_sec=10.0,
+                representation="profile",
+                mzs=[400.0],
+                intensities=[100.0],
+            ),
+            make_test_record(
+                spectrum_index=1,
+                dataset_id="MSV000080001",
+                run_id="MSV000080001/peak/r1.mzML",
+                source_file="r1.mzML",
+                scan_number=2,
+                ms_level=2,
+                rt_sec=12.0,
+                precursor_spectrum_index=0,
+                precursor_mz=400.5,
+                precursor_charge=2,
+                annotation="PEPTIDE",
+            ),
+        ],
+        src,
+        source_file=SourceFileMetadata(
+            name="r1.mzML",
+            location="file:///r1",
+            run_id="MSV000080001/peak/r1.mzML",
+            file_format="mzml",
+        ),
+        run_name="r1",
+    )
+    mask = np.asarray([0, 1], dtype=np.uint8)
+
+    with pytest.raises(ValueError, match="precursor_index"):
+        partition_mzpeak_files(
+            [src],
+            [mask],
+            {0: tmp_path / "strict_train.mzpeak"},
+            split_names={0: "train"},
+        )
+
+    out_path = tmp_path / "dropped_train.mzpeak"
+    stats = partition_mzpeak_files(
+        [src],
+        [mask],
+        {0: out_path},
+        split_names={0: "train"},
+        allow_dropped_precursor=[True],
+    )
+    assert stats[0].ms1_count == 0
+    assert stats[0].ms2_count == 1
+    idx_doc, zf = _verify_archive_container(out_path)
+    with zf:
+        contents = {
+            c["accession"]
+            for c in idx_doc["metadata"]["file_description"]["contents"]
+        }
+        assert "MS:1000579" not in contents
+        prec_tbl = pq.read_table(
+            io.BytesIO(zf.read("spectra_metadata_precursors.parquet"))
+        )
+        sel_tbl = pq.read_table(
+            io.BytesIO(zf.read("spectra_metadata_selected_ions.parquet"))
+        )
+        assert prec_tbl["precursor_index"].to_pylist() == [None]
+        assert prec_tbl["precursor_id"].to_pylist() == [
+            "mzspec:MSV000080001:r1.mzML:scan:1"
+        ]
+        assert sel_tbl["precursor_index"].to_pylist() == [None]

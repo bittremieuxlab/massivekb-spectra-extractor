@@ -30,6 +30,76 @@ def parseBoolParam(String flagName, Object rawVal) {
     error "${flagName} must be true or false (got ${rawVal})."
 }
 
+def formatRtNum(double val) {
+    def clean = (val == 0.0d) ? 0.0d : val
+    if (clean == Math.rint(clean) && Math.abs(clean) < 1e15d) {
+        return Long.toString(clean as long)
+    }
+    return Double.toString(clean)
+}
+
+def parseMs1FlankingScans(Object rawVal) {
+    if (rawVal == null || rawVal instanceof Boolean) {
+        error "--ms1_flanking_scans must be a non-negative integer or 'before,after' pair (got ${rawVal})."
+    }
+    def text = rawVal.toString().trim()
+    if (!text) {
+        error "--ms1_flanking_scans must not be empty."
+    }
+    def parts = text.split('[,/:]', -1) as List
+    if (!(parts.size() in [1, 2]) || !parts.every { p -> p.toString().trim().matches('^[0-9]+$') }) {
+        error "--ms1_flanking_scans must be a non-negative integer or 'before,after' pair (got ${rawVal})."
+    }
+    def nums = parts.collect { p ->
+        try {
+            return Integer.parseInt(p.toString().trim())
+        } catch (NumberFormatException _exc) {
+            error "--ms1_flanking_scans value out of integer range (got ${rawVal})."
+        }
+    }
+    def before = nums[0] as int
+    def after = (nums.size() == 1 ? nums[0] : nums[1]) as int
+    def canonical = (before == after) ? "${before}" : "${before},${after}"
+    return [before: before, after: after, canonical: canonical]
+}
+
+def parseMs1RtWindow(Object rawVal) {
+    if (rawVal == null) {
+        return null
+    }
+    if (rawVal instanceof Boolean) {
+        error "--ms1_rt_window must be a non-negative number or 'before,after' pair (got ${rawVal})."
+    }
+    def text = rawVal.toString().trim()
+    if (!text) {
+        error "--ms1_rt_window must not be empty when specified."
+    }
+    def num_regex = '^(?:\\d+(?:\\.\\d*)?|\\.\\d+)(?:[eE][+-]?\\d+)?$'
+    def parts = text.split('[,/:]', -1) as List
+    if (!(parts.size() in [1, 2]) || !parts.every { p -> p.toString().trim().matches(num_regex) }) {
+        error "--ms1_rt_window must be a non-negative number or 'before,after' pair (got ${rawVal})."
+    }
+    def vals = parts.collect { p ->
+        def v = Double.parseDouble(p.toString().trim())
+        if (!Double.isFinite(v) || v < 0.0d) {
+            error "--ms1_rt_window must be finite and >= 0 (got ${rawVal})."
+        }
+        return (v == 0.0d) ? 0.0d : v
+    }
+    def before = vals[0] as double
+    def after = (vals.size() == 1 ? vals[0] : vals[1]) as double
+    def beforeStr = formatRtNum(before)
+    def afterStr = formatRtNum(after)
+    def canonical = (before == after) ? beforeStr : "${beforeStr},${afterStr}"
+    return [
+        before   : before,
+        after    : after,
+        beforeStr: beforeStr,
+        afterStr : afterStr,
+        canonical: canonical,
+    ]
+}
+
 workflow MASSIVEKB_EXTRACT {
     main:
     if (!params.task_id && !params.metadata_tsv) {
@@ -51,11 +121,16 @@ workflow MASSIVEKB_EXTRACT {
     if (!(params.output_format in ['mzpeak', 'mgf'])) {
         error "Unsupported --output_format '${params.output_format}'. Use 'mzpeak' or 'mgf'."
     }
-    if ((params.ms1_flanking_scans as int) < 0) {
-        error "--ms1_flanking_scans must be >= 0 (got ${params.ms1_flanking_scans})."
-    }
-    if (params.ms1_rt_window != null && (params.ms1_rt_window as double) <= 0) {
-        error "--ms1_rt_window must be > 0 when specified (got ${params.ms1_rt_window})."
+    def flank_spec = parseMs1FlankingScans(params.ms1_flanking_scans)
+    def rt_spec = parseMs1RtWindow(params.ms1_rt_window)
+    def scans_active = (flank_spec.before > 0 || flank_spec.after > 0)
+    def rt_active = (rt_spec != null && (rt_spec.before > 0.0d || rt_spec.after > 0.0d))
+    if (scans_active && rt_active) {
+        def before_ok = (flank_spec.before > 0 && rt_spec.before > 0.0d)
+        def after_ok = (flank_spec.after > 0 && rt_spec.after > 0.0d)
+        if (!before_ok && !after_ok) {
+            error "--ms1_flanking_scans (${flank_spec.canonical}) and --ms1_rt_window (${rt_spec.canonical}) have no overlapping active side."
+        }
     }
     if ((params.runs_per_task as int) < 1) {
         error "--runs_per_task must be >= 1 (got ${params.runs_per_task})."
@@ -249,7 +324,8 @@ workflow MASSIVEKB_EXTRACT {
     def effective_task_id = params.task_id ?: 'local'
     def effective_prefix = params.output_prefix ?: "massivekb_${effective_task_id}"
     def effective_outdir = params.outdir ?: "results_${effective_task_id}"
-    def rt_window_str = params.ms1_rt_window != null ? params.ms1_rt_window.toString() : ''
+    def flank_str = flank_spec.canonical
+    def rt_window_str = rt_active ? rt_spec.canonical : ''
     def ftp_roots_str = params.ftp_roots != null ? params.ftp_roots.toString() : '__AUTO__'
     def mirror_str = params.local_mirror_dir ? params.local_mirror_dir.toString() : ''
     def local_mirror_input = params.local_mirror_dir
@@ -276,11 +352,19 @@ workflow MASSIVEKB_EXTRACT {
         ? "metadata_tsv=${params.metadata_tsv}"
         : "task_id=${effective_task_id} (ProteoSAFe)"
     def ms1_parts = []
-    if ((params.ms1_flanking_scans as int) > 0) {
-        ms1_parts << "+/-${params.ms1_flanking_scans} scans"
+    if (scans_active) {
+        if (flank_spec.before == flank_spec.after) {
+            ms1_parts << "+/-${flank_spec.before} scans"
+        } else {
+            ms1_parts << "${flank_spec.before} before, ${flank_spec.after} after scans"
+        }
     }
-    if (params.ms1_rt_window != null) {
-        ms1_parts << "+/-${params.ms1_rt_window} s"
+    if (rt_active) {
+        if (rt_spec.before == rt_spec.after) {
+            ms1_parts << "+/-${rt_spec.canonical} s"
+        } else {
+            ms1_parts << "${rt_spec.beforeStr} before, ${rt_spec.afterStr} after s"
+        }
     }
     def ms1_desc = ms1_parts ? ms1_parts.join(', ') : 'disabled (MS2 only)'
     def filter_desc = filter_enabled
@@ -374,7 +458,7 @@ workflow MASSIVEKB_EXTRACT {
         params.scan_column,
         ann_col,
         chg_col,
-        params.ms1_flanking_scans,
+        flank_str,
         rt_window_str,
         effective_task_id,
         params.intermediate_compression_level,
@@ -396,7 +480,7 @@ workflow MASSIVEKB_EXTRACT {
         params.output_format,
         effective_task_id,
         effective_prefix,
-        params.ms1_flanking_scans,
+        flank_str,
         rt_window_str,
         params.compression_level,
     )
@@ -405,7 +489,7 @@ workflow MASSIVEKB_EXTRACT {
         split_input_ch,
         effective_task_id,
         effective_prefix,
-        params.ms1_flanking_scans,
+        flank_str,
         rt_window_str,
         params.compression_level,
         effective_ratios_str,

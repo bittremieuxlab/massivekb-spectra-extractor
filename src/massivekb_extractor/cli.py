@@ -469,15 +469,23 @@ def _build_extract_run_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--ms1-flanking-scans",
-        type=int,
-        default=0,
-        help="Flanking MS1 spectra per side of each target MS2 (0=disabled)",
+        type=str,
+        default="0",
+        help=(
+            "Flanking MS1 scans around each target MS2: N (symmetric), "
+            "'before,after' (e.g. '1,0' for parent MS1 only), or 0 / '0,0' "
+            "for MS2 only"
+        ),
     )
     parser.add_argument(
         "--ms1-rt-window",
-        type=float,
+        type=str,
         default=None,
-        help="Retention-time half-window in seconds for MS1 selection",
+        help=(
+            "Retention-time window in seconds around each target MS2: W "
+            "(symmetric), 'before,after' (e.g. '30,0'), or 0 / '0,0' to "
+            "disable"
+        ),
     )
     parser.add_argument(
         "--task-id",
@@ -884,15 +892,21 @@ def _build_merge_spectra_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--ms1-flanking-scans",
-        type=int,
-        default=0,
-        help="Flanking MS1 scan setting recorded in mzPeak metadata",
+        type=str,
+        default="0",
+        help=(
+            "Flanking MS1 scan setting recorded in mzPeak metadata "
+            "(N or 'before,after'; 0 / '0,0' = disabled)"
+        ),
     )
     parser.add_argument(
         "--ms1-rt-window",
-        type=float,
+        type=str,
         default=None,
-        help="MS1 RT window setting recorded in mzPeak metadata",
+        help=(
+            "MS1 RT window setting in seconds recorded in mzPeak metadata "
+            "(W or 'before,after'; 0 / '0,0' = disabled)"
+        ),
     )
     parser.add_argument(
         "--compression-level",
@@ -1067,15 +1081,21 @@ def _build_split_spectra_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--ms1-flanking-scans",
-        type=int,
+        type=str,
         default=None,
-        help="Override flanking MS1 scans per side (default: auto)",
+        help=(
+            "Override flanking MS1 scans (N or 'before,after'; 0 / '0,0' "
+            "strips all MS1s; '1,0' keeps parent MS1 only; default: auto)"
+        ),
     )
     parser.add_argument(
         "--ms1-rt-window",
-        type=float,
+        type=str,
         default=None,
-        help="Override MS1 RT half-window in seconds (default: auto)",
+        help=(
+            "Override MS1 RT window in seconds (W or 'before,after'; "
+            "0 / '0,0' strips all MS1s; default: auto)"
+        ),
     )
     parser.add_argument(
         "--task-id",

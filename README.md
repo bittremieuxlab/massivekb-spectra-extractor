@@ -45,7 +45,13 @@ nextflow run . \
     --task_id YOUR_MASSIVE_TASK_ID \
     --max_psms_per_peptidoform 0
 
-# Include flanking MS1 spectra (up to 2 before & 2 after each MS2 within +/-30 s)
+# Include only each MS2's parent MS1 (1 before, 0 after; pass 0 or 0,0 for MS2-only)
+nextflow run . \
+    --task_id YOUR_MASSIVE_TASK_ID \
+    --ms1_flanking_scans 1,0
+
+# Include flanking MS1 spectra (up to 2 before & 2 after each MS2 within +/-30 s;
+# supports asymmetric before,after pairs such as --ms1_flanking_scans 2,1 --ms1_rt_window 30,10)
 # with a persistent write-through download cache for fast reruns
 nextflow run . \
     --task_id YOUR_MASSIVE_TASK_ID \
@@ -117,8 +123,8 @@ nextflow run . \
 | `--outdir` | `results_<task_id>` | Output directory |
 | `--output_prefix` | `massivekb_<task_id>` | Output filename stem and mzPeak `metadata.run.id` |
 | `--output_format` | `mzpeak` | `mzpeak` (MS1 + MS2, default) or `mgf` (MS2 only) |
-| `--ms1_flanking_scans` | `0` | Max flanking MS1 spectra on each side of each target MS2 (`0` disables count selection) |
-| `--ms1_rt_window` | `null` | Retention-time half-window in seconds around each target MS2 (`null` disables RT window; intersects with `--ms1_flanking_scans` when both are set) |
+| `--ms1_flanking_scans` | `0` | Flanking MS1 spectra around each target MS2: `N` (symmetric per side), `before,after` (e.g., `1,0` for parent MS1 only, `2,1` for 2 before & 1 after), or `0` / `0,0` for MS2-only (no MS1 unless `--ms1_rt_window` is set) |
+| `--ms1_rt_window` | `null` | Retention-time window in seconds around each target MS2: `W` (symmetric `±W` s), `before,after` (e.g., `30,0` for 30 s before only), or `null` / `0` / `0,0` to disable; intersects per side with `--ms1_flanking_scans` when both are active |
 | `--max_psms_per_peptidoform` | `1` | Max PSMs per unique `(peptidoform, charge)` selected to maximize dataset and run diversity (`0` or `null` keeps all PSMs) |
 | `--filter_seed` | `42` | Random seed for reproducible PSM filtering |
 | `--filter_passes` | `3` | Maximum optimization passes for source-diversity filtering |

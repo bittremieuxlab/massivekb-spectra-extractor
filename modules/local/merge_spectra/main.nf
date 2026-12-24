@@ -18,7 +18,10 @@ process MERGE_SPECTRA {
     def q_prefix = output_prefix.toString().replace("'", "'\"'\"'")
     def q_fmt = output_format.toString().replace("'", "'\"'\"'")
     def q_tid = task_id.toString().replace("'", "'\"'\"'")
-    def rt_arg = ms1_rt_window ? "--ms1-rt-window ${ms1_rt_window}" : ""
+    def q_flank = ms1_flanking_scans.toString().replace("'", "'\"'\"'")
+    def has_rt = ms1_rt_window != null && ms1_rt_window.toString() != ''
+    def q_rt = has_rt ? ms1_rt_window.toString().replace("'", "'\"'\"'") : ""
+    def rt_arg = has_rt ? "--ms1-rt-window '${q_rt}'" : ""
     """
     export OMP_NUM_THREADS=${task.cpus} OPENBLAS_NUM_THREADS=${task.cpus} MKL_NUM_THREADS=${task.cpus} ARROW_NUM_THREADS=${task.cpus}
     mkdir -p inputs
@@ -28,7 +31,7 @@ process MERGE_SPECTRA {
         --output-format '${q_fmt}' \
         --task-id '${q_tid}' \
         --run-id '${q_prefix}' \
-        --ms1-flanking-scans ${ms1_flanking_scans} \
+        --ms1-flanking-scans '${q_flank}' \
         --compression-level ${compression_level} \
         ${rt_arg}
     """

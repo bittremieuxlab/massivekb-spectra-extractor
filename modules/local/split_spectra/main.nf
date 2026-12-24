@@ -32,8 +32,12 @@ process SPLIT_SPECTRA {
     def q_ratios = has_ratios ? split_ratios.toString().replace("'", "'\"'\"'") : ""
     def q_val = has_val ? val_size.toString().replace("'", "'\"'\"'") : ""
     def q_test = has_test ? test_size.toString().replace("'", "'\"'\"'") : ""
-    def rt_arg = (ms1_rt_window != null && ms1_rt_window.toString() != '') ? "--ms1-rt-window ${ms1_rt_window}" : ""
-    def flank_arg = (ms1_flanking_scans != null && ms1_flanking_scans.toString() != '') ? "--ms1-flanking-scans ${ms1_flanking_scans}" : ""
+    def has_rt = ms1_rt_window != null && ms1_rt_window.toString() != ''
+    def has_flank = ms1_flanking_scans != null && ms1_flanking_scans.toString() != ''
+    def q_rt = has_rt ? ms1_rt_window.toString().replace("'", "'\"'\"'") : ""
+    def q_flank = has_flank ? ms1_flanking_scans.toString().replace("'", "'\"'\"'") : ""
+    def rt_arg = has_rt ? "--ms1-rt-window '${q_rt}'" : ""
+    def flank_arg = has_flank ? "--ms1-flanking-scans '${q_flank}'" : ""
     def sub_enabled = (
         (link_substrings instanceof Boolean)
             ? link_substrings
