@@ -66,7 +66,7 @@ def test_nextflow_lint_passes(tmp_path: Path) -> None:
             *(REPO_ROOT / "modules").rglob("*.nf"),
         ]
     )
-    assert len(nf_files) == 12
+    assert len(nf_files) == 13
     res = subprocess.run(
         [NEXTFLOW_BIN, "lint", *(str(p) for p in nf_files)],
         cwd=tmp_path,
@@ -1337,3 +1337,264 @@ def test_nextflow_ms1_upfront_validation_errors(
     assert res.returncode != 0
     combined = res.stdout + res.stderr
     assert expected_msg in combined, combined
+
+
+def _java_hashcode_hex(text: str) -> str:
+    h = 0
+    for ch in text:
+        h = ((31 * h) + ord(ch)) & 0xFFFFFFFF
+    return f"{h:08x}"
+
+
+def test_nextflow_multi_task_id_stub_defaults_and_validation(
+    tmp_path: Path,
+) -> None:
+    # Two short task IDs default to results_<id1>_<id2> and combine stats.
+    two_cwd = tmp_path / "two_ids"
+    two_cwd.mkdir()
+    res_two = _run_nextflow(
+        two_cwd,
+        "--task_id",
+        "stubA,stubB",
+        "-stub-run",
+    )
+    assert res_two.returncode == 0, res_two.stdout + res_two.stderr
+    assert sorted(
+        p.name for p in (two_cwd / "results_stubA_stubB").glob("*")
+    ) == [
+        "combine_metadata_stats.json",
+        "failed_processes.csv",
+        "massivekb_stubA_stubB.mzpeak",
+        "processing_summary.txt",
+        "source_coverage_report.txt",
+        "source_coverage_stats.json",
+    ]
+
+    # Three 32-char IDs (> 80 chars joined) fall back to bounded hashed stem.
+    id1 = "a" * 32
+    id2 = "b" * 32
+    id3 = "c" * 32
+    joined_csv = f"{id1},{id2},{id3}"
+    expected_stem = f"{id1}_plus2_{_java_hashcode_hex(joined_csv)}"
+    three_cwd = tmp_path / "three_ids"
+    three_cwd.mkdir()
+    res_three = _run_nextflow(
+        three_cwd,
+        "--task_id",
+        joined_csv,
+        "-stub-run",
+    )
+    assert res_three.returncode == 0, res_three.stdout + res_three.stderr
+    outdir_three = three_cwd / f"results_{expected_stem}"
+    assert outdir_three.is_dir()
+    assert (outdir_three / f"massivekb_{expected_stem}.mzpeak").is_file()
+    assert (outdir_three / "combine_metadata_stats.json").is_file()
+
+    # All-digit task ID (coerced to Integer/Long by Nextflow CLI) works.
+    num_cwd = tmp_path / "num_id"
+    num_cwd.mkdir()
+    res_num = _run_nextflow(num_cwd, "--task_id", "12345", "-stub-run")
+    assert res_num.returncode == 0, res_num.stdout + res_num.stderr
+    assert (num_cwd / "results_12345" / "massivekb_12345.mzpeak").is_file()
+
+    # Upfront rejection of malformed, boolean, or duplicate multi-ID values.
+    bare_res = _run_nextflow(tmp_path, "--task_id", "-stub-run")
+    assert bare_res.returncode != 0
+    assert "--task_id" in (bare_res.stdout + bare_res.stderr)
+
+    bool_cfg = tmp_path / "bool_tid.config"
+    bool_cfg.write_text("params.task_id = true\n", encoding="utf-8")
+    bool_res = _run_nextflow(tmp_path, "-c", str(bool_cfg), "-stub-run")
+    assert bool_res.returncode != 0
+    assert "--task_id" in (bool_res.stdout + bool_res.stderr)
+
+    for bad_id in (
+        "stubA,stubA",
+        "stubA,",
+        ",stubA",
+        "stubA,,stubB",
+        "stubA,../bad",
+    ):
+        bad_res = _run_nextflow(tmp_path, "--task_id", bad_id, "-stub-run")
+        assert bad_res.returncode != 0, bad_id
+        assert "--task_id" in (bad_res.stdout + bad_res.stderr)
+
+
+def test_nextflow_multi_metadata_tsv_combine_and_joint_filtering(
+    tmp_path: Path,
+) -> None:
+    mirror = tmp_path / "mirror"
+    run1_rel = "MSV000080001/peak/run1.mzML"
+    run2_rel = "MSV000080002/peak/run2.mzML"
+    (mirror / run1_rel).parent.mkdir(parents=True)
+    (mirror / run2_rel).parent.mkdir(parents=True)
+
+    write_mzml(
+        mirror / run1_rel,
+        [
+            SyntheticSpectrum(
+                "scan=1", 1, 10.0, mzs=(400.0,), intensities=(1e4,)
+            ),
+            SyntheticSpectrum(
+                "scan=2",
+                2,
+                12.0,
+                precursor_ref="scan=1",
+                precursor_mz=400.2,
+                precursor_charge=2,
+                dissociation="HCD",
+                mzs=(150.1, 250.2),
+                intensities=(50.0, 80.0),
+            ),
+            SyntheticSpectrum(
+                "scan=3",
+                2,
+                14.0,
+                precursor_ref="scan=1",
+                precursor_mz=450.2,
+                precursor_charge=2,
+                dissociation="HCD",
+                mzs=(160.1, 260.2),
+                intensities=(60.0, 90.0),
+            ),
+            SyntheticSpectrum(
+                "scan=4",
+                2,
+                16.0,
+                precursor_ref="scan=1",
+                precursor_mz=500.2,
+                precursor_charge=2,
+                dissociation="HCD",
+                mzs=(170.1, 270.2),
+                intensities=(70.0, 95.0),
+            ),
+        ],
+        indexed=True,
+    )
+    write_mzml(
+        mirror / run2_rel,
+        [
+            SyntheticSpectrum(
+                "scan=1", 1, 20.0, mzs=(500.0,), intensities=(1e4,)
+            ),
+            SyntheticSpectrum(
+                "scan=2",
+                2,
+                22.0,
+                precursor_ref="scan=1",
+                precursor_mz=500.2,
+                precursor_charge=2,
+                dissociation="HCD",
+                mzs=(180.1, 280.2),
+                intensities=(55.0, 85.0),
+            ),
+            SyntheticSpectrum(
+                "scan=3",
+                2,
+                24.0,
+                precursor_ref="scan=1",
+                precursor_mz=550.2,
+                precursor_charge=3,
+                dissociation="HCD",
+                mzs=(190.1, 290.2),
+                intensities=(65.0, 75.0),
+            ),
+        ],
+        indexed=True,
+    )
+
+    # Identical basenames in distinct dirs verify stageAs collision safety.
+    dir1 = tmp_path / "dir1"
+    dir2 = tmp_path / "dir2"
+    dir1.mkdir()
+    dir2.mkdir()
+    tsv1 = dir1 / "metadata.tsv"
+    tsv2 = dir2 / "metadata.tsv"
+    with tsv1.open("w", encoding="utf-8", newline="") as fh:
+        w = csv.writer(fh, delimiter="\t", lineterminator="\n")
+        w.writerow(["filename", "scan", "annotation", "charge"])
+        w.writerow([run1_rel, "2", "M+15.995PEPTIDE", "2+"])
+        w.writerow([run1_rel, "3", "CONFLICTA", "2"])
+        w.writerow([run1_rel, "4", "SHAREDPEP", "2"])
+    with tsv2.open("w", encoding="utf-8", newline="") as fh:
+        w = csv.writer(fh, delimiter="\t", lineterminator="\n")
+        w.writerow(["filename", "scan", "annotation", "charge"])
+        w.writerow([run1_rel, "2", "M[Oxidation]PEPTIDE", "2"])
+        w.writerow([run1_rel, "3", "CONFLICTB", "2"])
+        w.writerow([run2_rel, "2", "SHAREDPEP", "2"])
+        w.writerow([run2_rel, "3", "UNIQUEB", "3"])
+
+    run_cwd = tmp_path / "multi_live"
+    run_cwd.mkdir()
+    res = _run_nextflow(
+        run_cwd,
+        "--task_id",
+        "libA,libB",
+        "--metadata_tsv",
+        f"{tsv1},{tsv2}",
+        "--local_mirror_dir",
+        str(mirror),
+    )
+    assert res.returncode == 0, res.stdout + res.stderr
+
+    outdir = run_cwd / "results_libA_libB"
+    archive = outdir / "massivekb_libA_libB.mzpeak"
+    assert archive.is_file()
+    assert _read_nf_dp_params(archive)["MassIVE-KB task_id"] == "libA,libB"
+    with zipfile.ZipFile(archive, "r") as zf:
+        tbl = pq.read_table(io.BytesIO(zf.read("spectra_metadata.parquet")))
+    assert sorted(tbl["opt_annotation"].to_pylist()) == [
+        "M[Oxidation]PEPTIDE",
+        "SHAREDPEP",
+        "UNIQUEB",
+    ]
+
+    combine_json = json.loads(
+        (outdir / "combine_metadata_stats.json").read_text(encoding="utf-8")
+    )
+    assert [s["label"] for s in combine_json["sources"]] == ["libA", "libB"]
+    assert combine_json["total_input_rows"] == 7
+    assert combine_json["retained_rows"] == 4
+    assert combine_json["exact_duplicate_rows_dropped"] == 1
+    assert combine_json["conflicting_scans_dropped"] == 1
+    assert combine_json["conflicting_rows_dropped"] == 2
+
+    summary_text = (outdir / "processing_summary.txt").read_text(
+        encoding="utf-8"
+    )
+    assert "Task IDs: libA, libB" in summary_text
+    assert "=== METADATA COMBINATION ===" in summary_text
+    assert "=== SOURCE COVERAGE (FILTERING) ===" in summary_text
+
+    # Single literal TSV path containing a comma must not be split.
+    comma_tsv = tmp_path / "meta,v1.tsv"
+    comma_tsv.write_text(
+        f"filename\tscan\tannotation\tcharge\n{run1_rel}\t2\tCOMMAPEP\t2\n",
+        encoding="utf-8",
+    )
+    comma_cwd = tmp_path / "comma_single"
+    comma_cwd.mkdir()
+    res_comma = _run_nextflow(
+        comma_cwd,
+        "--task_id",
+        "commatest",
+        "--metadata_tsv",
+        str(comma_tsv),
+        "--local_mirror_dir",
+        str(mirror),
+    )
+    assert res_comma.returncode == 0, res_comma.stdout + res_comma.stderr
+    assert not (
+        comma_cwd / "results_commatest" / "combine_metadata_stats.json"
+    ).exists()
+
+    # Duplicate --metadata_tsv paths fail fast.
+    dup_res = _run_nextflow(
+        tmp_path,
+        "--metadata_tsv",
+        f"{tsv1},{tsv1}",
+        "--local_mirror_dir",
+        str(mirror),
+    )
+    assert dup_res.returncode != 0
+    assert "Duplicate --metadata_tsv" in (dup_res.stdout + dup_res.stderr)

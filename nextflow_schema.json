@@ -11,28 +11,35 @@
       "description": "Define pipeline inputs, output destinations, compression, and spectrum serialization format.",
       "properties": {
         "task_id": {
-          "type": ["string", "null"],
+          "type": ["string", "array", "null"],
           "default": null,
-          "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$",
-          "description": "MassIVE-KB ProteoSAFe task ID (downloads metadata automatically unless --metadata_tsv is provided)."
+          "pattern": "^\\s*[A-Za-z0-9][A-Za-z0-9._-]*(?:\\s*,\\s*[A-Za-z0-9][A-Za-z0-9._-]*)*\\s*$",
+          "items": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$"
+          },
+          "description": "One or more MassIVE-KB ProteoSAFe task IDs (comma-separated string or list; downloads metadata in parallel and combines before filtering unless --metadata_tsv is provided)."
         },
         "metadata_tsv": {
-          "type": ["string", "null"],
+          "type": ["string", "array", "null"],
           "default": null,
-          "format": "file-path",
-          "description": "Path to a local metadata TSV (skips DOWNLOAD_METADATA)."
+          "items": {
+            "type": "string",
+            "format": "file-path"
+          },
+          "description": "Path(s) to one or more local metadata TSVs (comma-separated string or list; skips DOWNLOAD_METADATA and combines when multiple paths are supplied)."
         },
         "outdir": {
           "type": ["string", "null"],
           "default": null,
           "format": "directory-path",
-          "description": "Output directory (defaults to results_<task_id> or results_local)."
+          "description": "Output directory (defaults to results_<task_id(s)> or results_local)."
         },
         "output_prefix": {
           "type": ["string", "null"],
           "default": null,
           "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$",
-          "description": "Filename stem and mzPeak run ID for merged output (defaults to massivekb_<task_id>)."
+          "description": "Filename stem and mzPeak run ID for merged output (defaults to massivekb_<task_id(s)>)."
         },
         "output_format": {
           "type": "string",

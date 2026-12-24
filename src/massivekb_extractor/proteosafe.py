@@ -12,7 +12,7 @@ import urllib.parse
 import urllib.request
 import uuid
 import zipfile
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -62,6 +62,66 @@ def validate_task_id(task_id: str) -> str:
             "(without '..')."
         )
     return cleaned
+
+
+def parse_task_ids(task_ids: str | Sequence[str]) -> list[str]:
+    """Parse and validate one or more ProteoSAFe task identifiers.
+
+    Accepts a single task ID, a comma-separated string of task IDs, or
+    a non-empty sequence of task ID strings. Preserves input order and
+    rejects empty segments, booleans, unsafe characters, and duplicates.
+
+    Parameters
+    ----------
+    task_ids : str or sequence of str
+        Single task ID, comma-separated task IDs (e.g. ``"id1,id2"``),
+        or sequence of task ID strings.
+
+    Returns
+    -------
+    list of str
+        Validated, deduplicated-checked task IDs in input order.
+
+    Raises
+    ------
+    ValueError
+        If input is empty, contains invalid or blank entries, includes
+        boolean values, or contains duplicate task identifiers.
+    """
+    if isinstance(task_ids, bool):
+        raise ValueError(
+            f"Invalid task_id {task_ids!r}: expected string or sequence."
+        )
+
+    raw_items: list[str]
+    if isinstance(task_ids, str):
+        if not task_ids.strip():
+            raise ValueError("Invalid task_id '': must not be empty.")
+        raw_items = task_ids.split(",")
+    elif isinstance(task_ids, Sequence):
+        if len(task_ids) == 0:
+            raise ValueError("task_ids sequence must not be empty.")
+        raw_items = []
+        for item in task_ids:
+            if isinstance(item, bool) or not isinstance(item, str):
+                raise ValueError(
+                    f"Invalid task_id entry {item!r}: expected string."
+                )
+            raw_items.append(item)
+    else:
+        raise ValueError(
+            f"Invalid task_id {task_ids!r}: expected string or sequence."
+        )
+
+    seen: set[str] = set()
+    parsed: list[str] = []
+    for raw in raw_items:
+        clean = validate_task_id(raw)
+        if clean in seen:
+            raise ValueError(f"Duplicate task_id {clean!r}.")
+        seen.add(clean)
+        parsed.append(clean)
+    return parsed
 
 
 def _build_download_url(base_url: str, view: str, task_id: str) -> str:

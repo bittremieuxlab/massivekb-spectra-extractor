@@ -27,6 +27,7 @@ from massivekb_extractor.ftp import (
     persist_cache_sha1,
 )
 from massivekb_extractor.grouping import group_tsv, make_group_id
+from massivekb_extractor.metadata import combine_metadata_tsvs
 from massivekb_extractor.mgf_io import merge_mgf_files, write_mgf_file
 from massivekb_extractor.ms_extract import (
     MS1SelectionConfig,
@@ -170,6 +171,105 @@ def download_metadata_main(argv: list[str] | None = None) -> int:
     elapsed = time.monotonic() - t0
     print(
         f"Downloaded metadata TSV for {args.task_id} -> {out} ({elapsed:.1f}s)"
+    )
+    return 0
+
+
+def _build_combine_metadata_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description=(
+            "Combine multiple MassIVE-KB metadata TSVs, deduplicating exact "
+            "matches and dropping conflicting scans."
+        )
+    )
+    _add_version_argument(parser)
+    parser.add_argument(
+        "tsv_files",
+        nargs="+",
+        type=Path,
+        help="Input metadata TSV files to combine",
+    )
+    parser.add_argument(
+        "--output",
+        type=Path,
+        required=True,
+        help="Destination path for the combined metadata TSV",
+    )
+    parser.add_argument(
+        "--source-label",
+        action="append",
+        default=None,
+        help=(
+            "Repeatable display label matching each input TSV "
+            "(defaults to input file stems)"
+        ),
+    )
+    parser.add_argument(
+        "--group-column",
+        default="filename",
+        help="TSV column identifying LC-MS run paths",
+    )
+    parser.add_argument(
+        "--scan-column",
+        default="scan",
+        help="TSV column containing integer target MS2 scan numbers",
+    )
+    parser.add_argument(
+        "--annotation-column",
+        default="annotation",
+        help="Optional TSV column with peptide annotations ('' disables)",
+    )
+    parser.add_argument(
+        "--charge-column",
+        default="charge",
+        help="Optional TSV column with precursor charges ('' disables)",
+    )
+    parser.add_argument(
+        "--normalize-paths",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Normalize remote paths before matching and emission",
+    )
+    parser.add_argument(
+        "--no-massive-path-rewrites",
+        action="store_true",
+        help="Disable MassIVE-KB dataset-specific FTP path rewrites",
+    )
+    parser.add_argument(
+        "--stats-output",
+        type=Path,
+        default=None,
+        help="Optional output path for combine_metadata_stats.json",
+    )
+    return parser
+
+
+def combine_metadata_main(argv: list[str] | None = None) -> int:
+    """Combine multiple MassIVE-KB metadata TSVs from CLI arguments."""
+    _configure_logging()
+    _configure_arrow_threads()
+    args = _build_combine_metadata_parser().parse_args(argv)
+    t0 = time.monotonic()
+    report = combine_metadata_tsvs(
+        tsv_paths=args.tsv_files,
+        output_tsv_path=args.output,
+        source_labels=args.source_label,
+        group_column=args.group_column,
+        scan_column=args.scan_column,
+        annotation_column=args.annotation_column or None,
+        charge_column=args.charge_column or None,
+        normalize_paths=args.normalize_paths,
+        apply_massive_quirks=not args.no_massive_path_rewrites,
+        stats_json_path=args.stats_output,
+    )
+    elapsed = time.monotonic() - t0
+    print(
+        f"Combined {len(report.sources)} metadata TSVs: "
+        f"{report.retained_rows}/{report.total_input_rows} PSMs retained "
+        f"({report.exact_duplicate_rows_dropped} duplicates dropped, "
+        f"{report.conflicting_scans_dropped} conflicting scans / "
+        f"{report.conflicting_rows_dropped} rows dropped) -> "
+        f"{args.output} ({elapsed:.1f}s)"
     )
     return 0
 
@@ -1280,6 +1380,15 @@ def _build_summarize_run_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional source_coverage_stats.json from massivekb-filter-psms",
     )
+    parser.add_argument(
+        "--combine-stats",
+        type=Path,
+        default=None,
+        help=(
+            "Optional combine_metadata_stats.json from "
+            "massivekb-combine-metadata"
+        ),
+    )
     return parser
 
 
@@ -1317,6 +1426,7 @@ def summarize_run_main(argv: list[str] | None = None) -> int:
         task_id=args.task_id,
         trace_path=args.trace_file,
         filter_stats_path=args.filter_stats,
+        combine_stats_path=args.combine_stats,
     )
     print(
         f"Summary for {report.task_id}: "

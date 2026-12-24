@@ -174,6 +174,73 @@ def _ingest_stats_files(
     return ok_by_gid, ok_by_file, err_by_gid, err_by_file
 
 
+def _format_task_id_line(task_id: str) -> str:
+    """Format single or comma-separated task IDs for the summary."""
+    parts = [part.strip() for part in task_id.split(",") if part.strip()]
+    if len(parts) > 1:
+        return f"Task IDs: {', '.join(parts)}"
+    return f"Task ID: {task_id}"
+
+
+def _load_combine_stats_lines(
+    combine_stats_path: Path | None,
+) -> list[str]:
+    """Format optional metadata-combination stats for the summary."""
+    if combine_stats_path is None or not combine_stats_path.is_file():
+        return []
+    try:
+        data = json.loads(combine_stats_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        logger.warning(
+            "Skipping unreadable combine stats file %s: %s",
+            combine_stats_path,
+            exc,
+        )
+        return []
+    if not isinstance(data, dict):
+        logger.warning(
+            "Skipping non-object combine stats file %s", combine_stats_path
+        )
+        return []
+    try:
+        raw_sources = data["sources"]
+        if not isinstance(raw_sources, list):
+            raise TypeError("sources must be a list")
+        source_labels: list[str] = []
+        source_counts: list[str] = []
+        for entry in raw_sources:
+            if not isinstance(entry, dict):
+                raise TypeError("source entries must be objects")
+            lbl = str(entry["label"])
+            cnt = int(entry["input_rows"])
+            source_labels.append(lbl)
+            source_counts.append(f"{lbl}={cnt}")
+        total_in = int(data["total_input_rows"])
+        retained = int(data["retained_rows"])
+        retention_pct = float(data["retention_pct"])
+        dups_dropped = int(data["exact_duplicate_rows_dropped"])
+        conf_scans = int(data["conflicting_scans_dropped"])
+        conf_rows = int(data["conflicting_rows_dropped"])
+    except (KeyError, TypeError, ValueError) as exc:
+        logger.warning(
+            "Skipping invalid combine stats file %s: %s",
+            combine_stats_path,
+            exc,
+        )
+        return []
+
+    return [
+        "",
+        "=== METADATA COMBINATION ===",
+        f"Input sources: {len(source_labels)} ({', '.join(source_labels)})",
+        f"Source PSMs: {', '.join(source_counts)}",
+        f"Total input PSMs: {total_in}",
+        f"Retained PSMs: {retained}/{total_in} ({retention_pct:.2f}%)",
+        f"Exact duplicates dropped: {dups_dropped}",
+        f"Conflicting scans dropped: {conf_scans} ({conf_rows} rows)",
+    ]
+
+
 def _load_filter_coverage_lines(
     filter_stats_path: Path | None,
 ) -> list[str]:
@@ -245,6 +312,7 @@ def generate_summary_and_failures(
     task_id: str,
     trace_path: str | Path | None = None,
     filter_stats_path: str | Path | None = None,
+    combine_stats_path: str | Path | None = None,
 ) -> SummaryReport:
     """Build ``processing_summary.txt`` and ``failed_processes.csv``.
 
@@ -273,6 +341,10 @@ def generate_summary_and_failures(
     filter_stats_path : str or Path, optional
         Optional ``source_coverage_stats.json`` emitted by
         ``filter_psms_tsv`` to append a source-coverage section.
+    combine_stats_path : str or Path, optional
+        Optional ``combine_metadata_stats.json`` emitted by
+        ``combine_metadata_tsvs`` to append a metadata-combination
+        section.
 
     Returns
     -------
@@ -335,7 +407,7 @@ def generate_summary_and_failures(
     lines = [
         "=== PROCESSING SUMMARY ===",
         f"Generated on: {now_utc}",
-        f"Task ID: {task_id}",
+        _format_task_id_line(task_id),
         "",
         f"Total runs: {total_runs}",
         f"Succeeded: {succeeded_runs}",
@@ -353,6 +425,13 @@ def generate_summary_and_failures(
         for gid, filename, _, count in failed_rows:
             lines.append(f"{gid}\t{filename}\t({count} target PSMs)")
 
+    lines.extend(
+        _load_combine_stats_lines(
+            Path(combine_stats_path)
+            if combine_stats_path is not None
+            else None
+        )
+    )
     lines.extend(
         _load_filter_coverage_lines(
             Path(filter_stats_path) if filter_stats_path is not None else None

@@ -102,3 +102,62 @@ def test_dockerfile_copy_from_has_no_arg_expansion_and_valid_stages() -> None:
                 f"COPY --from={ref!r} references undefined stage "
                 f"(defined: {sorted(defined_stages)})"
             )
+
+
+def test_task_id_schema_pattern_accepts_single_and_multi_and_rejects_bad() -> (
+    None
+):
+    schema = json.loads(
+        (REPO_ROOT / "nextflow_schema.json").read_text(encoding="utf-8")
+    )
+    tid_spec = schema["$defs"]["input_output_options"]["properties"]["task_id"]
+    pattern = re.compile(tid_spec["pattern"])
+    for valid in ("abc123", "id1,id2", "id1, id2, id3", "a_1-2.3, b_4"):
+        assert pattern.fullmatch(valid), f"Expected valid match for {valid!r}"
+    for invalid in (
+        "",
+        "   ",
+        "id1,",
+        ",id1",
+        "id1,,id2",
+        "../bad",
+        "id1,../bad",
+        "id1, has space",
+    ):
+        assert not pattern.fullmatch(invalid), (
+            f"Expected rejection for {invalid!r}"
+        )
+    assert set(tid_spec["type"]) == {"string", "array", "null"}
+    assert "items" in tid_spec
+
+
+def test_publish_dir_default_stem_consistent_across_nextflow_files() -> None:
+    modules_cfg = (REPO_ROOT / "conf" / "modules.config").read_text(
+        encoding="utf-8"
+    )
+    assert "results_${params.task_id ?: 'local'}" not in modules_cfg
+    assert "COMBINE_METADATA" in modules_cfg
+    assert "combine_metadata_stats.json" in modules_cfg
+
+    main_nf = (REPO_ROOT / "main.nf").read_text(encoding="utf-8")
+    assert "resolveDefaultTaskStem" in main_nf
+
+    wf_nf = (REPO_ROOT / "workflows" / "massivekb_extract.nf").read_text(
+        encoding="utf-8"
+    )
+    assert "def resolveDefaultTaskStem(" in wf_nf
+    assert "def parseTaskIds(" in wf_nf
+    assert "def parseMetadataTsvs(" in wf_nf
+    # Integer CLI/YAML task IDs (e.g. --task_id 12345) must be accepted, and
+    # literal metadata paths must use glob: false + isFile().
+    assert "instanceof Long" in wf_nf
+    assert "glob: false" in wf_nf
+    assert "isFile()" in wf_nf
+
+    combine_nf = (
+        REPO_ROOT / "modules" / "local" / "combine_metadata" / "main.nf"
+    ).read_text(encoding="utf-8")
+    # Safe printf format string (prevents % in filenames breaking stub) and
+    # --source-label= (prevents leading-dash filenames breaking argparse).
+    assert "printf '%s\\\\n'" in combine_nf
+    assert "--source-label=" in combine_nf

@@ -18,7 +18,13 @@ from pyteomics import mgf
 
 from massivekb_extractor.cli import (
     _build_split_spectra_parser,
+    combine_metadata_main,
+    extract_run_main,
+    filter_psms_main,
+    group_tsv_main,
+    merge_spectra_main,
     split_spectra_main,
+    summarize_run_main,
 )
 from massivekb_extractor.mzpeak_io import (
     MzPeakBatchWriter,
@@ -493,6 +499,7 @@ def test_all_clis_report_version(tmp_path: Path) -> None:
 
     for cmd in (
         "massivekb-download-metadata",
+        "massivekb-combine-metadata",
         "massivekb-filter-psms",
         "massivekb-group-tsv",
         "massivekb-extract-run",
@@ -1293,3 +1300,302 @@ def test_cli_asymmetric_ms1_flanking_and_no_ms1_roundtrip(
             ]
             == 0
         )
+
+
+def test_cli_combine_metadata_end_to_end_pipeline(tmp_path: Path) -> None:
+    mirror = tmp_path / "mirror"
+    run1_rel = "MSV000080001/peak/run1.mzML"
+    run2_rel = "MSV000080002/peak/run2.mzML"
+    (mirror / run1_rel).parent.mkdir(parents=True)
+    (mirror / run2_rel).parent.mkdir(parents=True)
+
+    write_mzml(
+        mirror / run1_rel,
+        [
+            SyntheticSpectrum(
+                "scan=1", 1, 10.0, mzs=(400.0,), intensities=(1e4,)
+            ),
+            SyntheticSpectrum(
+                "scan=2",
+                2,
+                12.0,
+                precursor_ref="scan=1",
+                precursor_mz=400.2,
+                precursor_charge=2,
+                dissociation="HCD",
+                mzs=(150.1, 250.2),
+                intensities=(50.0, 80.0),
+            ),
+            SyntheticSpectrum(
+                "scan=3",
+                2,
+                14.0,
+                precursor_ref="scan=1",
+                precursor_mz=450.2,
+                precursor_charge=2,
+                dissociation="HCD",
+                mzs=(160.1, 260.2),
+                intensities=(60.0, 90.0),
+            ),
+            SyntheticSpectrum(
+                "scan=4",
+                2,
+                16.0,
+                precursor_ref="scan=1",
+                precursor_mz=500.2,
+                precursor_charge=2,
+                dissociation="HCD",
+                mzs=(170.1, 270.2),
+                intensities=(70.0, 95.0),
+            ),
+        ],
+        indexed=True,
+    )
+    write_mzml(
+        mirror / run2_rel,
+        [
+            SyntheticSpectrum(
+                "scan=1", 1, 20.0, mzs=(500.0,), intensities=(1e4,)
+            ),
+            SyntheticSpectrum(
+                "scan=2",
+                2,
+                22.0,
+                precursor_ref="scan=1",
+                precursor_mz=500.2,
+                precursor_charge=2,
+                dissociation="HCD",
+                mzs=(180.1, 280.2),
+                intensities=(55.0, 85.0),
+            ),
+            SyntheticSpectrum(
+                "scan=3",
+                2,
+                24.0,
+                precursor_ref="scan=1",
+                precursor_mz=550.2,
+                precursor_charge=3,
+                dissociation="HCD",
+                mzs=(190.1, 290.2),
+                intensities=(65.0, 75.0),
+            ),
+        ],
+        indexed=True,
+    )
+
+    tsv1 = tmp_path / "taskA.tsv"
+    tsv2 = tmp_path / "taskB.tsv"
+    with tsv1.open("w", encoding="utf-8", newline="") as fh:
+        w = csv.writer(fh, delimiter="\t", lineterminator="\n")
+        w.writerow(["filename", "scan", "annotation", "charge"])
+        # Exact duplicate with tsv2 (MassIVE delta vs ProForma)
+        w.writerow([run1_rel, "2", "M+15.995PEPTIDE", "2+"])
+        # Conflict with tsv2 -> dropped
+        w.writerow([run1_rel, "3", "CONFLICTA", "2"])
+        # Shared peptidoform ion across tsv1/tsv2 (different scans) -> capped
+        w.writerow([run1_rel, "4", "SHAREDPEP", "2"])
+
+    with tsv2.open("w", encoding="utf-8", newline="") as fh:
+        w = csv.writer(fh, delimiter="\t", lineterminator="\n")
+        w.writerow(["filename", "scan", "annotation", "charge"])
+        w.writerow([run1_rel, "2", "M[Oxidation]PEPTIDE", "2"])
+        w.writerow([run1_rel, "3", "CONFLICTB", "2"])
+        w.writerow([run2_rel, "2", "SHAREDPEP", "2"])
+        w.writerow([run2_rel, "3", "UNIQUEB", "3"])
+
+    combined_tsv = tmp_path / "combined.tsv"
+    combine_stats = tmp_path / "combine_metadata_stats.json"
+    assert (
+        combine_metadata_main(
+            [
+                str(tsv1),
+                str(tsv2),
+                "--output",
+                str(combined_tsv),
+                "--source-label",
+                "taskA",
+                "--source-label",
+                "taskB",
+                "--stats-output",
+                str(combine_stats),
+            ]
+        )
+        == 0
+    )
+
+    filtered_tsv = tmp_path / "filtered.tsv"
+    filter_stats = tmp_path / "source_coverage_stats.json"
+    assert (
+        filter_psms_main(
+            [
+                str(combined_tsv),
+                "--output",
+                str(filtered_tsv),
+                "--max-psms-per-peptidoform",
+                "1",
+                "--stats-output",
+                str(filter_stats),
+            ]
+        )
+        == 0
+    )
+
+    groups_dir = tmp_path / "groups"
+    manifest = tmp_path / "manifest.tsv"
+    assert (
+        group_tsv_main(
+            [
+                str(filtered_tsv),
+                "filename",
+                str(groups_dir),
+                "--manifest",
+                str(manifest),
+                "--runs-per-task",
+                "10",
+                "--normalize-paths",
+                "--project-columns",
+                "--convert-proforma",
+            ]
+        )
+        == 0
+    )
+
+    extracted_dir = tmp_path / "extracted"
+    stats_dir = tmp_path / "stats"
+    extracted_dir.mkdir()
+    stats_dir.mkdir()
+    for grp_tsv in sorted(groups_dir.glob("*.tsv")):
+        gid = grp_tsv.stem
+        assert (
+            extract_run_main(
+                [
+                    str(grp_tsv),
+                    "--group-id",
+                    gid,
+                    "--output",
+                    str(extracted_dir / f"{gid}.mzpeak"),
+                    "--stats-output",
+                    str(stats_dir / f"{gid}.stats.json"),
+                    "--task-id",
+                    "taskA,taskB",
+                    "--local-mirror-dir",
+                    str(mirror),
+                ]
+            )
+            == 0
+        )
+
+    merged_mzpeak = tmp_path / "massivekb_taskA_taskB.mzpeak"
+    assert (
+        merge_spectra_main(
+            [
+                "--input-dir",
+                str(extracted_dir),
+                "--output",
+                str(merged_mzpeak),
+                "--task-id",
+                "taskA,taskB",
+                "--run-id",
+                "massivekb_taskA_taskB",
+            ]
+        )
+        == 0
+    )
+
+    summary_txt = tmp_path / "processing_summary.txt"
+    failed_csv = tmp_path / "failed_processes.csv"
+    assert (
+        summarize_run_main(
+            [
+                "--manifest",
+                str(manifest),
+                "--stats-dir",
+                str(stats_dir),
+                "--task-id",
+                "taskA,taskB",
+                "--summary-output",
+                str(summary_txt),
+                "--failed-output",
+                str(failed_csv),
+                "--combine-stats",
+                str(combine_stats),
+                "--filter-stats",
+                str(filter_stats),
+            ]
+        )
+        == 0
+    )
+
+    # Verify mzPeak spectra and archive provenance.
+    dp_params = _read_cli_dp_params(merged_mzpeak)
+    assert dp_params["MassIVE-KB task_id"] == "taskA,taskB"
+    with zipfile.ZipFile(merged_mzpeak, "r") as zf:
+        meta_tbl = pq.read_table(
+            io.BytesIO(zf.read("spectra_metadata.parquet"))
+        )
+
+    anns = sorted(meta_tbl.column("opt_annotation").to_pylist())
+    assert anns == ["M[Oxidation]PEPTIDE", "SHAREDPEP", "UNIQUEB"]
+
+    summary_text = summary_txt.read_text(encoding="utf-8")
+    assert "Task IDs: taskA, taskB" in summary_text
+    assert "=== METADATA COMBINATION ===" in summary_text
+    assert "Input sources: 2 (taskA, taskB)" in summary_text
+    assert "Exact duplicates dropped: 1" in summary_text
+    assert "Conflicting scans dropped: 1 (2 rows)" in summary_text
+    assert "=== SOURCE COVERAGE (FILTERING) ===" in summary_text
+
+    # Verify disabled annotation/charge flags and mismatched label error.
+    no_ann_out = tmp_path / "no_ann.tsv"
+    assert (
+        combine_metadata_main(
+            [
+                str(tsv1),
+                str(tsv2),
+                "--output",
+                str(no_ann_out),
+                "--annotation-column",
+                "",
+                "--charge-column",
+                "",
+            ]
+        )
+        == 0
+    )
+    with no_ann_out.open("r", encoding="utf-8", newline="") as fh:
+        assert next(csv.reader(fh, delimiter="\t")) == ["filename", "scan"]
+
+    with pytest.raises(ValueError, match="source_labels"):
+        combine_metadata_main(
+            [
+                str(tsv1),
+                str(tsv2),
+                "--output",
+                str(tmp_path / "bad_lbl.tsv"),
+                "--source-label",
+                "only_one",
+            ]
+        )
+
+    # Leading-dash source labels work via --source-label=<value>.
+    dash_stats = tmp_path / "dash_stats.json"
+    assert (
+        combine_metadata_main(
+            [
+                str(tsv1),
+                str(tsv2),
+                "--output",
+                str(tmp_path / "dash_out.tsv"),
+                "--source-label=-cohortA.tsv",
+                "--source-label=-cohortB.tsv",
+                "--stats-output",
+                str(dash_stats),
+            ]
+        )
+        == 0
+    )
+    dash_payload = json.loads(dash_stats.read_text(encoding="utf-8"))
+    assert [s["label"] for s in dash_payload["sources"]] == [
+        "-cohortA.tsv",
+        "-cohortB.tsv",
+    ]

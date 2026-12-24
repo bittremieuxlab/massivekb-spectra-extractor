@@ -34,6 +34,14 @@ nextflow run . --help
 # batched at 10 runs per dataset task)
 nextflow run . --task_id YOUR_MASSIVE_TASK_ID
 
+# Combine two (or more) MassIVE-KB tasks into a single export
+# (downloads metadata in parallel, deduplicates exact matches, drops conflicting scans,
+# and applies joint diversity filtering and run deduplication across tasks)
+nextflow run . \
+    --task_id TASK_ID_1,TASK_ID_2 \
+    --outdir results_combined \
+    --output_prefix massivekb_combined
+
 # Keep up to 5 diverse PSMs per (peptidoform, charge) ion with a custom seed
 nextflow run . \
     --task_id YOUR_MASSIVE_TASK_ID \
@@ -118,10 +126,10 @@ nextflow run . \
 
 | Parameter | Default | Description |
 |-----------|---------|-------------|
-| `--task_id` | `null` | MassIVE-KB ProteoSAFe task ID |
-| `--metadata_tsv` | `null` | Optional local metadata TSV (skips `DOWNLOAD_METADATA`) |
-| `--outdir` | `results_<task_id>` | Output directory |
-| `--output_prefix` | `massivekb_<task_id>` | Output filename stem and mzPeak `metadata.run.id` |
+| `--task_id` | `null` | MassIVE-KB ProteoSAFe task ID, or comma-separated IDs (or list via `-params-file`) to combine into one export |
+| `--metadata_tsv` | `null` | Optional local metadata TSV path, or comma-separated paths to combine (skips `DOWNLOAD_METADATA`) |
+| `--outdir` | `results_<task_id(s)>` | Output directory (for 3+ long IDs, uses a bounded hashed stem unless set explicitly) |
+| `--output_prefix` | `massivekb_<task_id(s)>` | Output filename stem and mzPeak `metadata.run.id` |
 | `--output_format` | `mzpeak` | `mzpeak` (MS1 + MS2, default) or `mgf` (MS2 only) |
 | `--ms1_flanking_scans` | `0` | Flanking MS1 spectra around each target MS2: `N` (symmetric per side), `before,after` (e.g., `1,0` for parent MS1 only, `2,1` for 2 before & 1 after), or `0` / `0,0` for MS2-only (no MS1 unless `--ms1_rt_window` is set) |
 | `--ms1_rt_window` | `null` | Retention-time window in seconds around each target MS2: `W` (symmetric `±W` s), `before,after` (e.g., `30,0` for 30 s before only), or `null` / `0` / `0,0` to disable; intersects per side with `--ms1_flanking_scans` when both are active |
@@ -165,6 +173,7 @@ See [`nextflow_schema.json`](nextflow_schema.json) or run `nextflow run . --help
 │   └── massivekb_extract.nf        # Primary DSL2 workflow and parameter validation
 ├── modules/local/                  # Modular Nextflow processes invoking massivekb-* CLIs
 │   ├── download_metadata/main.nf
+│   ├── combine_metadata/main.nf
 │   ├── filter_psms/main.nf
 │   ├── group_tsv/main.nf
 │   ├── extract_run/main.nf
@@ -180,11 +189,13 @@ See [`nextflow_schema.json`](nextflow_schema.json) or run `nextflow run . --help
 
 ```mermaid
 flowchart TD
-    T["--task_id (MassIVE-KB)"] --> DL["DOWNLOAD_METADATA"]
-    M["--metadata_tsv (local)"] --> FILT["FILTER_PSMS"]
-    DL --> FILT
+    T["--task_id (1 or more MassIVE-KB IDs)"] --> DL["DOWNLOAD_METADATA (parallel per task)"]
+    M["--metadata_tsv (1 or more local TSVs)"] --> COMB["COMBINE_METADATA (when 2+ inputs)"]
+    DL --> COMB
+    COMB -->|"deduplicated, conflict-free metadata"| FILT["FILTER_PSMS"]
+    COMB -.->|"combine_metadata_stats.json"| SUM["SUMMARIZE_RUNS"]
     FILT -->|"filtered metadata"| GRP["GROUP_TSV"]
-    FILT -.->|"source_coverage_stats.json"| SUM["SUMMARIZE_RUNS"]
+    FILT -.->|"source_coverage_stats.json"| SUM
     FILT --> COV["source_coverage_report.txt & .json"]
 
     GRP -->|"dataset-scoped batches (--runs_per_task)"| E1["EXTRACT_RUN (Batch 1)"]
@@ -215,13 +226,14 @@ flowchart TD
     SUM --> REP["processing_summary.txt & failed_processes.csv"]
 ```
 
-1. **`DOWNLOAD_METADATA`**: Fetches the MassIVE-KB PSM metadata table for `--task_id` (skipped when `--metadata_tsv` is supplied).
-2. **`FILTER_PSMS`** *(optional)*: Normalizes peptide annotations to ProForma 2.0 and limits PSMs per unique `(peptidoform, charge)` (`--max_psms_per_peptidoform`, default `1`) while maximizing coverage across datasets and runs (skipped when set to `0` or `null`).
-3. **`GROUP_TSV`**: Ensures peptide annotations are in ProForma 2.0, deduplicates LC-MS runs, optionally filters to `--retry_failed`, and partitions runs into dataset-scoped batches (`--runs_per_task`) along with a `manifest.tsv`.
-4. **`EXTRACT_RUN`** *(parallel)*: Processes up to `--max_download_forks` batches concurrently—checking `--local_mirror_dir` and `--download_cache_dir` before FTP—and extracts target MS2 spectra plus optional flanking MS1 scans. Per-run errors are isolated so one bad file does not abort the rest of its batch.
-5. **`MERGE_SPECTRA`** *(default)*: Combines all extracted batches into a single `<output_prefix>.mzpeak` (or `.mgf`) archive.
-6. **`SPLIT_SPECTRA`** *(optional, when `--split_dataset`, `--split_ratios`, `--val_size`, or `--test_size` is set)*: Replaces `MERGE_SPECTRA` and partitions extracted `.mzpeak` batches directly into sequence-disjoint, similarity-aware `<output_prefix>_{train,val,test}.mzpeak` archives (omitting `0`-target splits).
-7. **`SUMMARIZE_RUNS`**: Writes `processing_summary.txt` (including a source-coverage section when `FILTER_PSMS` ran) and `failed_processes.csv` (which can be passed to `--retry_failed` to reprocess only failed runs).
+1. **`DOWNLOAD_METADATA`**: Fetches the MassIVE-KB PSM metadata table for each `--task_id` in parallel (skipped when `--metadata_tsv` is supplied).
+2. **`COMBINE_METADATA`** *(automatic when 2+ task IDs or local TSVs are supplied)*: Aligns active PSM columns, normalizes paths/ProForma/charges, deduplicates exact `(filename, scan, annotation, charge)` matches, drops all rows for any `(filename, scan)` with conflicting identifications, and emits `combine_metadata_stats.json`.
+3. **`FILTER_PSMS`** *(optional)*: Normalizes peptide annotations to ProForma 2.0 and limits PSMs per unique `(peptidoform, charge)` (`--max_psms_per_peptidoform`, default `1`) while maximizing coverage across datasets and runs (skipped when set to `0` or `null`).
+4. **`GROUP_TSV`**: Ensures peptide annotations are in ProForma 2.0, deduplicates LC-MS runs, optionally filters to `--retry_failed`, and partitions runs into dataset-scoped batches (`--runs_per_task`) along with a `manifest.tsv`.
+5. **`EXTRACT_RUN`** *(parallel)*: Processes up to `--max_download_forks` batches concurrently—checking `--local_mirror_dir` and `--download_cache_dir` before FTP—and extracts target MS2 spectra plus optional flanking MS1 scans. Per-run errors are isolated so one bad file does not abort the rest of its batch.
+6. **`MERGE_SPECTRA`** *(default)*: Combines all extracted batches into a single `<output_prefix>.mzpeak` (or `.mgf`) archive.
+7. **`SPLIT_SPECTRA`** *(optional, when `--split_dataset`, `--split_ratios`, `--val_size`, or `--test_size` is set)*: Replaces `MERGE_SPECTRA` and partitions extracted `.mzpeak` batches directly into sequence-disjoint, similarity-aware `<output_prefix>_{train,val,test}.mzpeak` archives (omitting `0`-target splits).
+8. **`SUMMARIZE_RUNS`**: Writes `processing_summary.txt` (including metadata-combination and source-coverage sections when applicable) and `failed_processes.csv` (which can be passed to `--retry_failed` to reprocess only failed runs).
 
 ## Output Format (mzPeak)
 

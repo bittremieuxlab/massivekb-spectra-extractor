@@ -15,6 +15,7 @@ from massivekb_extractor.proteosafe import (
     DEFAULT_HTTP_TIMEOUT,
     MetadataDownloadError,
     download_proteosafe_metadata,
+    parse_task_ids,
     validate_task_id,
 )
 
@@ -233,3 +234,34 @@ def test_download_proteosafe_default_timeout_handles_slow_responses(
         opener=_opener,
     )
     assert seen_timeouts == [pytest.approx(600.0)]
+
+
+def test_parse_task_ids_single_comma_separated_and_sequence() -> None:
+    assert parse_task_ids("abc123") == ["abc123"]
+    assert parse_task_ids(" id1 , id2 ") == ["id1", "id2"]
+    assert parse_task_ids(["id1", "id2", "id3"]) == ["id1", "id2", "id3"]
+    assert parse_task_ids(("task_a", "task-b.1")) == ["task_a", "task-b.1"]
+
+
+def test_parse_task_ids_rejects_empty_duplicates_booleans_and_unsafe() -> None:
+    bad_inputs: list[Any] = [
+        "",
+        "   ",
+        "id1,",
+        ",id1",
+        "id1,,id2",
+        "id1, ,id2",
+        [],
+        ["id1", ""],
+        ["id1", "id1"],
+        "id1,id1",
+        "id1, id1",
+        "ok,../bad",
+        "ok,has space",
+        True,
+        False,
+        ["id1", True],
+    ]
+    for bad in bad_inputs:
+        with pytest.raises(ValueError):
+            parse_task_ids(bad)

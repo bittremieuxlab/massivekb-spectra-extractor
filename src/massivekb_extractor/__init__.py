@@ -25,6 +25,11 @@ from massivekb_extractor.ftp import (
     fetch_spectrum_file,
 )
 from massivekb_extractor.grouping import GroupManifestEntry, group_tsv
+from massivekb_extractor.metadata import (
+    CombineMetadataReport,
+    SourceMetadataStats,
+    combine_metadata_tsvs,
+)
 from massivekb_extractor.mgf_io import merge_mgf_files, write_mgf_file
 from massivekb_extractor.ms_extract import (
     MS1SelectionConfig,
@@ -46,6 +51,7 @@ from massivekb_extractor.proforma import to_proforma
 from massivekb_extractor.proteosafe import (
     MetadataDownloadError,
     download_proteosafe_metadata,
+    parse_task_ids,
 )
 from massivekb_extractor.splitting import (
     SplitConfig,
@@ -62,6 +68,7 @@ from massivekb_extractor.summary import (
 )
 
 __all__ = [
+    "CombineMetadataReport",
     "DiversityWeights",
     "DownloadError",
     "DownloadResult",
@@ -75,6 +82,7 @@ __all__ = [
     "ScanLookupError",
     "SourceDistributionStats",
     "SourceFileMetadata",
+    "SourceMetadataStats",
     "SpectrumRecord",
     "SplitConfig",
     "SplitReport",
@@ -84,6 +92,7 @@ __all__ = [
     "TransientDownloadError",
     "__version__",
     "canonicalize_peptide_sequence",
+    "combine_metadata_tsvs",
     "download_proteosafe_metadata",
     "extract_run_spectra",
     "fetch_spectrum_file",
@@ -98,6 +107,7 @@ __all__ = [
     "parse_ms1_flanking_scans",
     "parse_ms1_rt_window",
     "parse_split_ratios",
+    "parse_task_ids",
     "split_mzpeak_files",
     "to_proforma",
     "write_mgf_file",

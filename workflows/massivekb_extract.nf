@@ -7,6 +7,7 @@
  */
 
 include { DOWNLOAD_METADATA } from '../modules/local/download_metadata/main'
+include { COMBINE_METADATA  } from '../modules/local/combine_metadata/main'
 include { FILTER_PSMS       } from '../modules/local/filter_psms/main'
 include { GROUP_TSV         } from '../modules/local/group_tsv/main'
 include { EXTRACT_RUN       } from '../modules/local/extract_run/main'
@@ -100,18 +101,166 @@ def parseMs1RtWindow(Object rawVal) {
     ]
 }
 
+def parseTaskIds(Object rawVal) {
+    if (rawVal == null) {
+        return []
+    }
+    if (rawVal instanceof Boolean) {
+        error "Invalid --task_id '${rawVal}': expected one or more comma-separated task IDs."
+    }
+    def raw_items = []
+    if (rawVal instanceof List) {
+        if (rawVal.isEmpty()) {
+            error "Invalid --task_id: list must not be empty."
+        }
+        rawVal.each { item ->
+            if (item == null || item instanceof Boolean) {
+                error "Invalid --task_id entry '${item}': expected string or integer."
+            }
+            if (!(item instanceof CharSequence || item instanceof Integer || item instanceof Long || item instanceof BigInteger)) {
+                error "Invalid --task_id entry '${item}': expected string or integer."
+            }
+            raw_items << item.toString()
+        }
+    } else if (rawVal instanceof CharSequence) {
+        def text = rawVal.toString()
+        if (!text.trim()) {
+            error "Invalid --task_id '${rawVal}': must not be empty."
+        }
+        raw_items = text.split(',', -1) as List
+    } else if (rawVal instanceof Integer || rawVal instanceof Long || rawVal instanceof BigInteger) {
+        raw_items = [rawVal.toString()]
+    } else {
+        error "Invalid --task_id '${rawVal}': expected string, integer, or list."
+    }
+
+    def safe_id_regex = '^[A-Za-z0-9][A-Za-z0-9._-]*$'
+    def seen = [] as Set
+    def parsed = []
+    raw_items.each { raw ->
+        def tid = raw.toString().trim()
+        if (tid.toLowerCase() in ['true', 'false']) {
+            error "Invalid --task_id '${rawVal}': boolean value not allowed; provide one or more task IDs."
+        }
+        if (!tid || !tid.matches(safe_id_regex) || tid.contains('..')) {
+            error "Invalid --task_id '${rawVal}': each ID must match ^[A-Za-z0-9][A-Za-z0-9._-]*\$ without '..'."
+        }
+        if (seen.contains(tid)) {
+            error "Duplicate --task_id '${tid}' in '${rawVal}'."
+        }
+        seen << tid
+        parsed << tid
+    }
+    return parsed
+}
+
+def resolveDefaultTaskStem(Object rawVal) {
+    if (rawVal == null || rawVal instanceof Boolean) {
+        return 'local'
+    }
+    def raw_items = (rawVal instanceof List)
+        ? rawVal.collect { item -> item != null ? item.toString().trim() : '' }
+        : rawVal.toString().split(',', -1).collect { item -> item.trim() }
+    def ids = raw_items.findAll { item -> item }
+    if (!ids) {
+        return 'local'
+    }
+    if (ids.size() == 1) {
+        return ids[0]
+    }
+    def joined = ids.join('_')
+    if (joined.length() <= 80) {
+        return joined
+    }
+    def tag = Integer.toHexString(ids.join(',').hashCode()).padLeft(8, '0')
+    def lead = ids[0].length() > 32 ? ids[0].substring(0, 32) : ids[0]
+    return "${lead}_plus${ids.size() - 1}_${tag}"
+}
+
+def parseMetadataTsvs(Object rawVal) {
+    if (rawVal == null) {
+        return []
+    }
+    if (rawVal instanceof Boolean) {
+        error "Invalid --metadata_tsv '${rawVal}': expected one or more file paths."
+    }
+    def raw_items = []
+    if (rawVal instanceof List) {
+        if (rawVal.isEmpty()) {
+            error "Invalid --metadata_tsv: list must not be empty."
+        }
+        rawVal.each { item ->
+            if (item == null || item instanceof Boolean) {
+                error "Invalid --metadata_tsv entry '${item}': expected file path."
+            }
+            raw_items << item.toString().trim()
+        }
+    } else if (rawVal instanceof CharSequence) {
+        def raw_str = rawVal.toString().trim()
+        if (!raw_str) {
+            error "Invalid --metadata_tsv '${rawVal}': must not be empty."
+        }
+        if (raw_str.contains(',') && !file(raw_str, glob: false).isFile()) {
+            raw_items = (raw_str.split(',', -1) as List).collect { p -> p.toString().trim() }
+        } else {
+            raw_items = [raw_str]
+        }
+    } else {
+        error "Invalid --metadata_tsv '${rawVal}': expected file path(s)."
+    }
+
+    def seen = [] as Set
+    def resolved = []
+    raw_items.each { item ->
+        if (!item) {
+            error "Invalid --metadata_tsv '${rawVal}': empty path segment."
+        }
+        def p = file(item, glob: false, checkIfExists: true)
+        if (!p.isFile()) {
+            error "Invalid --metadata_tsv '${item}': expected a file path, not a directory."
+        }
+        def norm_key = item.contains('://')
+            ? p.toUriString()
+            : p.toAbsolutePath().normalize().toString()
+        if (seen.contains(norm_key)) {
+            error "Duplicate --metadata_tsv path '${item}'."
+        }
+        seen << norm_key
+        resolved << p
+    }
+    return resolved
+}
+
+def deriveMetadataSourceLabels(List metadataFiles, List taskIds) {
+    if (taskIds && taskIds.size() == metadataFiles.size()) {
+        return taskIds
+    }
+    def names = metadataFiles.collect { p -> p.name.toString() }
+    if (names.toSet().size() == names.size()) {
+        return names
+    }
+    def parent_names = metadataFiles.collect { p ->
+        def parent = p.parent
+        return parent ? "${parent.name}/${p.name}" : p.name.toString()
+    }
+    if (parent_names.toSet().size() == parent_names.size()) {
+        return parent_names
+    }
+    def indexed = []
+    metadataFiles.eachWithIndex { p, idx ->
+        indexed << "${p.name}#${idx + 1}"
+    }
+    return indexed
+}
+
 workflow MASSIVEKB_EXTRACT {
     main:
-    if (!params.task_id && !params.metadata_tsv) {
-        error "Provide --task_id YOUR_MASSIVE_TASK_ID (or --metadata_tsv PATH)."
+    def task_ids = parseTaskIds(params.task_id)
+    def metadata_files = parseMetadataTsvs(params.metadata_tsv)
+    if (!task_ids && !metadata_files) {
+        error "Provide --task_id YOUR_MASSIVE_TASK_ID (comma-separated for multiple) or --metadata_tsv PATH."
     }
     def safe_id_regex = '^[A-Za-z0-9][A-Za-z0-9._-]*$'
-    if (params.task_id != null) {
-        def raw_tid = params.task_id.toString()
-        if (!raw_tid.matches(safe_id_regex) || raw_tid.contains('..')) {
-            error "Invalid --task_id '${raw_tid}': must match ^[A-Za-z0-9][A-Za-z0-9._-]*\$ without '..'."
-        }
-    }
     if (params.output_prefix != null) {
         def raw_pref = params.output_prefix.toString()
         if (!raw_pref.matches(safe_id_regex) || raw_pref.contains('..')) {
@@ -321,9 +470,10 @@ workflow MASSIVEKB_EXTRACT {
         }
     }
 
-    def effective_task_id = params.task_id ?: 'local'
-    def effective_prefix = params.output_prefix ?: "massivekb_${effective_task_id}"
-    def effective_outdir = params.outdir ?: "results_${effective_task_id}"
+    def effective_task_id = task_ids ? task_ids.join(',') : 'local'
+    def default_stem = resolveDefaultTaskStem(task_ids)
+    def effective_prefix = params.output_prefix ?: "massivekb_${default_stem}"
+    def effective_outdir = params.outdir ?: "results_${default_stem}"
     def flank_str = flank_spec.canonical
     def rt_window_str = rt_active ? rt_spec.canonical : ''
     def ftp_roots_str = params.ftp_roots != null ? params.ftp_roots.toString() : '__AUTO__'
@@ -348,9 +498,17 @@ workflow MASSIVEKB_EXTRACT {
         ? file(params.retry_failed, checkIfExists: true)
         : []
 
-    def input_desc = params.metadata_tsv
-        ? "metadata_tsv=${params.metadata_tsv}"
-        : "task_id=${effective_task_id} (ProteoSAFe)"
+    def input_desc = metadata_files
+        ? (
+            metadata_files.size() == 1
+                ? "metadata_tsv=${metadata_files[0]}"
+                : "metadata_tsv=${metadata_files.collect { p -> p.toString() }.join(', ')} (${metadata_files.size()} local files)"
+        )
+        : (
+            task_ids.size() == 1
+                ? "task_id=${task_ids[0]} (ProteoSAFe)"
+                : "task_ids=${task_ids.join(', ')} (${task_ids.size()} ProteoSAFe tasks)"
+        )
     def ms1_parts = []
     if (scans_active) {
         if (flank_spec.before == flank_spec.after) {
@@ -404,15 +562,56 @@ workflow MASSIVEKB_EXTRACT {
     banner_lines << "========================================================================="
     log.info banner_lines.join('\n')
 
-    metadata_ch = params.metadata_tsv
-        ? channel.fromPath(params.metadata_tsv, checkIfExists: true)
-        : DOWNLOAD_METADATA(
-            effective_task_id,
+    def needs_combine = (metadata_files.size() > 1) || (!metadata_files && task_ids.size() > 1)
+    if (metadata_files) {
+        if (metadata_files.size() == 1) {
+            metadata_ch = channel.of(metadata_files[0])
+            combine_stats_input = []
+            combine_stats_ch = channel.empty()
+        } else {
+            def meta_labels = deriveMetadataSourceLabels(metadata_files, task_ids)
+            combine_in_ch = channel.of(tuple(meta_labels, metadata_files))
+        }
+    } else {
+        downloaded = DOWNLOAD_METADATA(
+            channel.fromList(task_ids),
             params.proteosafe_url,
             params.proteosafe_view,
             params.http_timeout,
             params.http_max_retries,
-        ).metadata_tsv
+        )
+        if (task_ids.size() == 1) {
+            metadata_ch = downloaded.metadata_tsv
+            combine_stats_input = []
+            combine_stats_ch = channel.empty()
+        } else {
+            combine_in_ch = downloaded.metadata
+                .toList()
+                .map { pairs ->
+                    def order_map = [:]
+                    task_ids.eachWithIndex { tid, idx -> order_map[tid] = idx }
+                    def sorted_pairs = pairs.sort(false) { a, b -> order_map[a[0]] <=> order_map[b[0]] }
+                    return tuple(
+                        sorted_pairs.collect { pair -> pair[0] },
+                        sorted_pairs.collect { pair -> pair[1] },
+                    )
+                }
+        }
+    }
+
+    if (needs_combine) {
+        combined = COMBINE_METADATA(
+            combine_in_ch,
+            params.group_column,
+            params.scan_column,
+            ann_col,
+            chg_col,
+            params.massive_path_rewrites,
+        )
+        metadata_ch = combined.combined_tsv
+        combine_stats_input = combined.combine_stats
+        combine_stats_ch = combined.combine_stats
+    }
 
     if (filter_enabled) {
         filtered = FILTER_PSMS(
@@ -507,12 +706,14 @@ workflow MASSIVEKB_EXTRACT {
         extracted.stats.toList(),
         effective_task_id,
         filter_stats_input,
+        combine_stats_input,
     )
 
     emit:
     spectra         = merged.merged.mix(split_res.splits)
     summary         = summarized.summary
     failed_csv      = summarized.failed_csv
+    combine_stats   = combine_stats_ch
     coverage_report = coverage_report_ch
     coverage_stats  = coverage_stats_ch
     split_report    = split_res.report

@@ -7,6 +7,7 @@ process SUMMARIZE_RUNS {
     path stats_files, stageAs: 'stats/*'
     val task_id
     path filter_stats
+    path combine_stats
 
     output:
     path "processing_summary.txt", emit: summary
@@ -17,6 +18,8 @@ process SUMMARIZE_RUNS {
     def q_tid = task_id.toString().replace("'", "'\"'\"'")
     def q_fstats = filter_stats ? filter_stats.toString().replace("'", "'\"'\"'") : ""
     def filter_stats_arg = filter_stats ? "--filter-stats '${q_fstats}'" : ""
+    def q_cstats = combine_stats ? combine_stats.toString().replace("'", "'\"'\"'") : ""
+    def combine_stats_arg = combine_stats ? "--combine-stats '${q_cstats}'" : ""
     """
     mkdir -p stats
     massivekb-summarize-run \
@@ -25,7 +28,8 @@ process SUMMARIZE_RUNS {
         --task-id '${q_tid}' \
         --summary-output processing_summary.txt \
         --failed-output failed_processes.csv \
-        ${filter_stats_arg}
+        ${filter_stats_arg} \
+        ${combine_stats_arg}
     """
 
     stub:

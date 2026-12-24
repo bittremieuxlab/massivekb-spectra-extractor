@@ -11,6 +11,7 @@ process DOWNLOAD_METADATA {
 
     output:
     path "candidate_library_spectra_${task_id}.tsv", emit: metadata_tsv
+    tuple val(task_id), path("candidate_library_spectra_${task_id}.tsv"), emit: metadata
 
     script:
     def q_task_id = task_id.toString().replace("'", "'\"'\"'")

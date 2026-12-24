@@ -4,7 +4,7 @@
  * MassIVE-KB spectral reference extraction pipeline entry point.
  */
 
-include { MASSIVEKB_EXTRACT } from './workflows/massivekb_extract'
+include { MASSIVEKB_EXTRACT; resolveDefaultTaskStem } from './workflows/massivekb_extract'
 
 def helpMessage() {
     log.info """
@@ -16,10 +16,10 @@ def helpMessage() {
       nextflow run . -profile test,uv
 
     Input / Output:
-      --task_id                        MassIVE-KB ProteoSAFe task ID (or use --metadata_tsv)
-      --metadata_tsv                   Local metadata TSV (skips DOWNLOAD_METADATA)
-      --outdir                         Output directory (default: results_<task_id>)
-      --output_prefix                  Merged file prefix (default: massivekb_<task_id>)
+      --task_id                        MassIVE-KB ProteoSAFe task ID (or comma-separated IDs to combine; or use --metadata_tsv)
+      --metadata_tsv                   Local metadata TSV path (or comma-separated paths to combine; skips DOWNLOAD_METADATA)
+      --outdir                         Output directory (default: results_<task_id(s)>)
+      --output_prefix                  Merged file prefix (default: massivekb_<task_id(s)>)
       --output_format                  'mzpeak' (default) or 'mgf'
       --publish_dir_mode               publishDir mode: copy, link, move, symlink (default: copy)
       --intermediate_compression_level Per-batch Zstd compression level (default: 1)
@@ -90,9 +90,9 @@ def logCompletionSummary() {
         return
     }
 
-    def effective_task_id = params.task_id ?: 'local'
-    def effective_prefix = params.output_prefix ?: "massivekb_${effective_task_id}"
-    def outdir_str = params.outdir ? params.outdir.toString() : "results_${effective_task_id}"
+    def default_stem = resolveDefaultTaskStem(params.task_id)
+    def effective_prefix = params.output_prefix ?: "massivekb_${default_stem}"
+    def outdir_str = params.outdir ? params.outdir.toString() : "results_${default_stem}"
     def split_flag = (
         (params.split_dataset instanceof Boolean)
             ? params.split_dataset
@@ -105,6 +105,7 @@ def logCompletionSummary() {
         params.test_size != null
     )
     def stats = [:]
+    def combine_stats_exists = false
     def coverage_report_exists = false
     def split_report_file = null
     def split_stats = [:]
@@ -121,6 +122,7 @@ def logCompletionSummary() {
                 }
             }
         }
+        combine_stats_exists = outdir_path.resolve('combine_metadata_stats.json').isFile()
         coverage_report_exists = outdir_path.resolve('source_coverage_report.txt').isFile()
         def cand_report = outdir_path.resolve('split_report.txt')
         if (split_enabled && cand_report.isFile()) {
@@ -185,6 +187,11 @@ def logCompletionSummary() {
         def target_str = stats['Target PSMs requested'] ? "; ${stats['Target PSMs requested']} target PSMs" : ''
         done_lines << " Spectra        : ${stats['MS2 spectra extracted']} MS2, ${stats['MS1 spectra extracted']} MS1 (${stats['Total spectra extracted']} total${target_str})"
     }
+    if (stats['Input sources']) {
+        def dup_str = stats['Exact duplicates dropped'] ? ", ${stats['Exact duplicates dropped']} duplicates dropped" : ''
+        def conf_str = stats['Conflicting scans dropped'] ? ", ${stats['Conflicting scans dropped']} conflicting scans dropped" : ''
+        done_lines << " Combined       : ${stats['Input sources']}; ${stats['Retained PSMs'] ?: ''} PSMs retained${dup_str}${conf_str}"
+    }
     if (stats['Dataset coverage']) {
         def retained_str = stats['PSMs retained'] ? "${stats['PSMs retained']} PSMs retained; " : ''
         def run_cov_str = stats['Run coverage'] ? ", runs ${stats['Run coverage']}" : ''
@@ -202,6 +209,9 @@ def logCompletionSummary() {
         }
         done_lines << "                  ${outdir_str}/split_stats.json"
         done_lines << "                  ${outdir_str}/processing_summary.txt"
+        if (combine_stats_exists) {
+            done_lines << "                  ${outdir_str}/combine_metadata_stats.json"
+        }
         if (coverage_report_exists) {
             done_lines << "                  ${outdir_str}/source_coverage_report.txt"
         }
@@ -259,6 +269,9 @@ def logCompletionSummary() {
     } else {
         done_lines << " Outputs        : ${outdir_str}/${effective_prefix}.${params.output_format}"
         done_lines << "                  ${outdir_str}/processing_summary.txt"
+        if (combine_stats_exists) {
+            done_lines << "                  ${outdir_str}/combine_metadata_stats.json"
+        }
         if (coverage_report_exists) {
             done_lines << "                  ${outdir_str}/source_coverage_report.txt"
         }

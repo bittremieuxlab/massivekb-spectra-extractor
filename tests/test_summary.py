@@ -380,3 +380,125 @@ def test_summary_appends_source_coverage_section_when_filter_stats_provided(
     assert "=== SOURCE COVERAGE (FILTERING) ===" not in (
         missing_summary.read_text(encoding="utf-8")
     )
+
+
+def test_summary_multi_task_ids_and_combine_stats(tmp_path: Path) -> None:
+    manifest = tmp_path / "manifest.tsv"
+    _write_manifest(manifest, [("group_a", "MSV000080001/a.mzML", 12)])
+    stats_a = tmp_path / "group_a.stats.json"
+    stats_a.write_text(
+        json.dumps(
+            {
+                "group_id": "group_a",
+                "filename": "MSV000080001/a.mzML",
+                "ms2_count": 12,
+                "ms1_count": 0,
+                "total_spectra": 12,
+            }
+        ),
+        encoding="utf-8",
+    )
+    combine_stats = tmp_path / "combine_metadata_stats.json"
+    combine_stats.write_text(
+        json.dumps(
+            {
+                "sources": [
+                    {"label": "id1", "input_rows": 10},
+                    {"label": "id2", "input_rows": 8},
+                ],
+                "total_input_rows": 18,
+                "unique_scans": 14,
+                "retained_rows": 12,
+                "retention_pct": 100.0 * 12 / 18,
+                "exact_duplicate_rows_dropped": 2,
+                "conflicting_scans_dropped": 2,
+                "conflicting_rows_dropped": 4,
+                "output_columns": ["filename", "scan", "annotation", "charge"],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    summary_path = tmp_path / "processing_summary.txt"
+    generate_summary_and_failures(
+        manifest_path=manifest,
+        stats_paths=[stats_a],
+        summary_path=summary_path,
+        failed_csv_path=tmp_path / "failed.csv",
+        task_id="id1,id2",
+        combine_stats_path=combine_stats,
+    )
+    text = summary_path.read_text(encoding="utf-8")
+    assert "Task IDs: id1, id2" in text
+    assert "Task ID:" not in text
+    assert "=== METADATA COMBINATION ===" in text
+    assert "Input sources: 2 (id1, id2)" in text
+    assert "Source PSMs: id1=10, id2=8" in text
+    assert "Total input PSMs: 18" in text
+    assert "Retained PSMs: 12/18 (66.67%)" in text
+    assert "Exact duplicates dropped: 2" in text
+    assert "Conflicting scans dropped: 2 (4 rows)" in text
+
+    # Zero-retained-row combine stats render cleanly without division error.
+    zero_stats = tmp_path / "combine_zero.json"
+    zero_stats.write_text(
+        json.dumps(
+            {
+                "sources": [
+                    {"label": "id1", "input_rows": 0},
+                    {"label": "id2", "input_rows": 0},
+                ],
+                "total_input_rows": 0,
+                "unique_scans": 0,
+                "retained_rows": 0,
+                "retention_pct": 0.0,
+                "exact_duplicate_rows_dropped": 0,
+                "conflicting_scans_dropped": 0,
+                "conflicting_rows_dropped": 0,
+                "output_columns": ["filename", "scan"],
+            }
+        ),
+        encoding="utf-8",
+    )
+    zero_summary = tmp_path / "summary_zero_combine.txt"
+    generate_summary_and_failures(
+        manifest_path=manifest,
+        stats_paths=[stats_a],
+        summary_path=zero_summary,
+        failed_csv_path=tmp_path / "failed_zero_combine.csv",
+        task_id="id1,id2",
+        combine_stats_path=zero_stats,
+    )
+    assert "Retained PSMs: 0/0 (0.00%)" in zero_summary.read_text(
+        encoding="utf-8"
+    )
+
+    # Malformed, incomplete, or missing combine stats are skipped cleanly.
+    for idx, payload in enumerate(("{corrupt", "{}", "[]", '{"sources": 1}')):
+        bad = tmp_path / f"bad_combine_{idx}.json"
+        bad.write_text(payload, encoding="utf-8")
+        bad_summary = tmp_path / f"bad_combine_summary_{idx}.txt"
+        generate_summary_and_failures(
+            manifest_path=manifest,
+            stats_paths=[stats_a],
+            summary_path=bad_summary,
+            failed_csv_path=tmp_path / f"bad_combine_failed_{idx}.csv",
+            task_id="single_id",
+            combine_stats_path=bad,
+        )
+        bad_text = bad_summary.read_text(encoding="utf-8")
+        assert "Task ID: single_id" in bad_text
+        assert "=== METADATA COMBINATION ===" not in bad_text
+
+    missing_summary = tmp_path / "missing_combine_summary.txt"
+    generate_summary_and_failures(
+        manifest_path=manifest,
+        stats_paths=[stats_a],
+        summary_path=missing_summary,
+        failed_csv_path=tmp_path / "missing_combine_failed.csv",
+        task_id="single_id",
+        combine_stats_path=tmp_path / "does_not_exist.json",
+    )
+    assert "=== METADATA COMBINATION ===" not in missing_summary.read_text(
+        encoding="utf-8"
+    )
